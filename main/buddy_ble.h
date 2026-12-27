@@ -9,6 +9,8 @@
 #define BUDDY_NUS_SERVICE_UUID16_FIRST 0x0001
 #define BUDDY_NUS_RX_UUID16_FIRST 0x0002
 #define BUDDY_NUS_TX_UUID16_FIRST 0x0003
+#define BUDDY_NUS_AUDIO_TX_UUID16_FIRST 0x0004
+#define BUDDY_NUS_AUDIO_RX_UUID16_FIRST 0x0005
 
 #define BUDDY_NUS_SERVICE_UUID_BYTES                                                       \
     0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, \
@@ -18,6 +20,12 @@
         0x40, 0x6e
 #define BUDDY_NUS_TX_UUID_BYTES                                                            \
     0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x03, 0x00, \
+        0x40, 0x6e
+#define BUDDY_NUS_AUDIO_TX_UUID_BYTES                                                      \
+    0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x04, 0x00, \
+        0x40, 0x6e
+#define BUDDY_NUS_AUDIO_RX_UUID_BYTES                                                      \
+    0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 0x05, 0x00, \
         0x40, 0x6e
 
 #define BUDDY_BLE_TX_CHUNK_MAX 244U
@@ -29,6 +37,7 @@ typedef enum {
     BUDDY_BLE_EVENT_PASSKEY,
     BUDDY_BLE_EVENT_ENCRYPTION,
     BUDDY_BLE_EVENT_RX_LINE,
+    BUDDY_BLE_EVENT_AUDIO_RX,
     BUDDY_BLE_EVENT_BOND_DELETE_RESULT,
 } buddy_ble_event_type_t;
 
@@ -59,6 +68,11 @@ typedef struct {
             size_t length;
             uint32_t connection_generation;
         } rx_line;
+        struct {
+            const uint8_t *data;
+            size_t length;
+            uint32_t connection_generation;
+        } audio_rx;
         struct {
             int status;
             bool success;
@@ -103,6 +117,9 @@ esp_err_t buddy_ble_stop(void);
 esp_err_t buddy_ble_send(const char *data, size_t length);
 esp_err_t buddy_ble_send_for_generation(const char *data, size_t length,
                                         uint32_t expected_generation);
+esp_err_t buddy_ble_send_audio_for_generation(const uint8_t *data, size_t length,
+                                              uint32_t expected_generation);
+bool buddy_ble_is_audio_subscribed(uint32_t expected_generation);
 bool buddy_ble_is_generation_secure(uint32_t expected_generation);
 bool buddy_ble_is_connected(void);
 bool buddy_ble_is_encrypted(void);

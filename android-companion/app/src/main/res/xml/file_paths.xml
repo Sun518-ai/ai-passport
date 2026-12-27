@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path
+        name="external_recordings"
+        path="Recordings/AIPassport" />
+    <external-files-path
+        name="app_music_recordings"
+        path="Music/AIPassport" />
+    <external-files-path
+        name="app_recordings"
+        path="Recordings/AIPassport" />
+    <files-path
+        name="internal_recordings"
+        path="." />
+</paths>

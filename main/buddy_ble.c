@@ -140,6 +140,8 @@ typedef struct {
     bool secure;
     bool notify_subscribed;
     uint32_t subscription_generation;
+    bool audio_notify_subscribed;
+    uint32_t audio_subscription_generation;
     bool delete_bonds_pending;
     bool reset_scheduled;
     bool delete_final_reported;
@@ -164,7 +166,9 @@ static buddy_ble_state_t s_ble = {
 };
 static char s_device_name[BUDDY_BLE_DEVICE_NAME_SIZE];
 static uint8_t s_tx_scratch[BUDDY_BLE_TX_CHUNK_MAX];
+static uint8_t s_audio_rx_scratch[BUDDY_BLE_TX_CHUNK_MAX];
 static uint16_t s_tx_value_handle;
+static uint16_t s_audio_tx_value_handle;
 static uint8_t s_own_addr_type;
 static struct ble_npl_event s_delete_bonds_event;
 static struct ble_npl_event s_termination_recovery_event;
@@ -175,10 +179,16 @@ static struct ble_npl_callout s_adv_retry_callout;
 static const ble_uuid128_t s_nus_service_uuid = BLE_UUID128_INIT(BUDDY_NUS_SERVICE_UUID_BYTES);
 static const ble_uuid128_t s_nus_rx_uuid = BLE_UUID128_INIT(BUDDY_NUS_RX_UUID_BYTES);
 static const ble_uuid128_t s_nus_tx_uuid = BLE_UUID128_INIT(BUDDY_NUS_TX_UUID_BYTES);
+static const ble_uuid128_t s_nus_audio_tx_uuid =
+    BLE_UUID128_INIT(BUDDY_NUS_AUDIO_TX_UUID_BYTES);
+static const ble_uuid128_t s_nus_audio_rx_uuid =
+    BLE_UUID128_INIT(BUDDY_NUS_AUDIO_RX_UUID_BYTES);
 
 static int buddy_gap_event(struct ble_gap_event *event, void *context);
 static int buddy_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                              struct ble_gatt_access_ctxt *context, void *arg);
+static int buddy_audio_rx_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
+                                      struct ble_gatt_access_ctxt *context, void *arg);
 static void buddy_emit(const buddy_ble_event_t *event);
 static int buddy_reconcile_advertising(void);
 
@@ -301,6 +311,19 @@ static const struct ble_gatt_svc_def s_gatt_services[] = {
                          BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC,
                 .val_handle = &s_tx_value_handle,
             },
+            {
+                .uuid = &s_nus_audio_tx_uuid.u,
+                .access_cb = buddy_gatt_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                         BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC,
+                .val_handle = &s_audio_tx_value_handle,
+            },
+            {
+                .uuid = &s_nus_audio_rx_uuid.u,
+                .access_cb = buddy_audio_rx_gatt_access,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP |
+                         BLE_GATT_CHR_F_WRITE_ENC,
+            },
             {0},
         },
     },
@@ -417,6 +440,52 @@ static int buddy_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                             &rx_context) == BUDDY_LINE_ABORTED) {
             break;
         }
+    }
+    return 0;
+}
+
+static int buddy_audio_rx_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
+                                      struct ble_gatt_access_ctxt *context, void *arg)
+{
+    uint16_t total_len;
+    uint32_t generation;
+    bool accept_write;
+
+    (void)attr_handle;
+    (void)arg;
+
+    if (context->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
+    accept_write = buddy_ble_transport_available(s_ble.start_requested,
+                                                 s_ble.stop_pending) &&
+                   s_ble.conn_handle == conn_handle && s_ble.secure;
+    generation = s_ble.connection_generation;
+    xSemaphoreGive(s_ble.mutex);
+    if (!accept_write) {
+        return BLE_ATT_ERR_INSUFFICIENT_ENC;
+    }
+
+    total_len = OS_MBUF_PKTLEN(context->om);
+    if (total_len == 0U || total_len > sizeof(s_audio_rx_scratch)) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (os_mbuf_copydata(context->om, 0, total_len, s_audio_rx_scratch) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    {
+        const buddy_ble_event_t event = {
+            .type = BUDDY_BLE_EVENT_AUDIO_RX,
+            .data.audio_rx = {
+                .data = s_audio_rx_scratch,
+                .length = total_len,
+                .connection_generation = generation,
+            },
+        };
+        buddy_emit(&event);
     }
     return 0;
 }
@@ -970,6 +1039,8 @@ static void buddy_on_disconnect(uint16_t conn_handle, int reason)
         s_ble.secure = false;
         s_ble.notify_subscribed = false;
         s_ble.subscription_generation = 0;
+        s_ble.audio_notify_subscribed = false;
+        s_ble.audio_subscription_generation = 0;
         buddy_line_init(&s_ble.rx);
         emit_disconnect = true;
         ++s_ble.advertising_epoch;
@@ -1038,6 +1109,8 @@ static int buddy_gap_event(struct ble_gap_event *event, void *context)
         s_ble.secure = false;
         s_ble.notify_subscribed = false;
         s_ble.subscription_generation = 0;
+        s_ble.audio_notify_subscribed = false;
+        s_ble.audio_subscription_generation = 0;
         buddy_line_init(&s_ble.rx);
         xSemaphoreGive(s_ble.mutex);
 
@@ -1128,12 +1201,16 @@ static int buddy_gap_event(struct ble_gap_event *event, void *context)
             if (!s_ble.secure) {
                 s_ble.notify_subscribed = false;
                 s_ble.subscription_generation = 0;
+                s_ble.audio_notify_subscribed = false;
+                s_ble.audio_subscription_generation = 0;
             }
         } else if (link_matches) {
             s_ble.encrypted = false;
             s_ble.secure = false;
             s_ble.notify_subscribed = false;
             s_ble.subscription_generation = 0;
+            s_ble.audio_notify_subscribed = false;
+            s_ble.audio_subscription_generation = 0;
         }
         xSemaphoreGive(s_ble.mutex);
         if (publish_event) {
@@ -1144,12 +1221,18 @@ static int buddy_gap_event(struct ble_gap_event *event, void *context)
 
     case BLE_GAP_EVENT_SUBSCRIBE:
         xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
-        if (s_ble.conn_handle == event->subscribe.conn_handle &&
-            event->subscribe.attr_handle == s_tx_value_handle) {
-            s_ble.notify_subscribed = event->subscribe.cur_notify != 0;
-            s_ble.subscription_generation = s_ble.notify_subscribed
-                                                ? s_ble.connection_generation
-                                                : 0;
+        if (s_ble.conn_handle == event->subscribe.conn_handle) {
+            if (event->subscribe.attr_handle == s_tx_value_handle) {
+                s_ble.notify_subscribed = event->subscribe.cur_notify != 0;
+                s_ble.subscription_generation = s_ble.notify_subscribed
+                                                    ? s_ble.connection_generation
+                                                    : 0;
+            } else if (event->subscribe.attr_handle == s_audio_tx_value_handle) {
+                s_ble.audio_notify_subscribed = event->subscribe.cur_notify != 0;
+                s_ble.audio_subscription_generation = s_ble.audio_notify_subscribed
+                                                          ? s_ble.connection_generation
+                                                          : 0;
+            }
         }
         xSemaphoreGive(s_ble.mutex);
         return 0;
@@ -1254,6 +1337,8 @@ static void buddy_on_reset(int reason)
     s_ble.secure = false;
     s_ble.notify_subscribed = false;
     s_ble.subscription_generation = 0;
+    s_ble.audio_notify_subscribed = false;
+    s_ble.audio_subscription_generation = 0;
     s_ble.host_synced = false;
     ++s_ble.advertising_epoch;
     s_ble.reset_scheduled = false;
@@ -1362,6 +1447,9 @@ static int buddy_runtime_gatt_init(void *context)
     }
     if (rc == 0) {
         rc = ble_svc_gap_device_name_set(s_device_name);
+    }
+    if (rc == 0) {
+        rc = ble_att_set_preferred_mtu(247);
     }
     return rc;
 }
@@ -1532,6 +1620,8 @@ esp_err_t buddy_ble_stop(void)
         s_ble.secure = false;
         s_ble.notify_subscribed = false;
         s_ble.subscription_generation = 0;
+        s_ble.audio_notify_subscribed = false;
+        s_ble.audio_subscription_generation = 0;
     } else if (s_ble.stopping_conn_handle == conn_handle) {
         s_ble.stopping_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     }
@@ -1621,6 +1711,65 @@ esp_err_t buddy_ble_send_for_generation(const char *data, size_t length,
     return buddy_ble_send_internal(data, length, true, expected_generation);
 }
 
+esp_err_t buddy_ble_send_audio_for_generation(const uint8_t *data, size_t length,
+                                              uint32_t expected_generation)
+{
+    uint16_t conn_handle;
+    size_t fragment_size;
+    struct os_mbuf *mbuf;
+    int rc;
+
+    if (data == NULL || length == 0U || length > BUDDY_BLE_TX_CHUNK_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ble.initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
+    conn_handle = s_ble.conn_handle;
+    if (!buddy_ble_tx_generation_matches(
+            buddy_ble_transport_available(s_ble.start_requested, s_ble.stop_pending),
+            s_ble.secure, s_ble.audio_notify_subscribed,
+            conn_handle != BLE_HS_CONN_HANDLE_NONE, expected_generation,
+            s_ble.connection_generation, s_ble.audio_subscription_generation)) {
+        xSemaphoreGive(s_ble.mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    fragment_size = buddy_ble_tx_fragment_size(ble_att_mtu(conn_handle));
+    if (fragment_size < length) {
+        xSemaphoreGive(s_ble.mutex);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    mbuf = ble_hs_mbuf_from_flat(data, (uint16_t)length);
+    if (mbuf == NULL) {
+        xSemaphoreGive(s_ble.mutex);
+        return ESP_ERR_NO_MEM;
+    }
+    rc = ble_gatts_notify_custom(conn_handle, s_audio_tx_value_handle, mbuf);
+    xSemaphoreGive(s_ble.mutex);
+    return rc == 0 ? ESP_OK : buddy_ble_error(rc);
+}
+
+bool buddy_ble_is_audio_subscribed(uint32_t expected_generation)
+{
+    bool subscribed;
+
+    if (!s_ble.initialized) {
+        return false;
+    }
+    xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
+    subscribed = buddy_ble_tx_generation_matches(
+        buddy_ble_transport_available(s_ble.start_requested, s_ble.stop_pending),
+        s_ble.secure, s_ble.audio_notify_subscribed,
+        s_ble.conn_handle != BLE_HS_CONN_HANDLE_NONE, expected_generation,
+        s_ble.connection_generation, s_ble.audio_subscription_generation);
+    xSemaphoreGive(s_ble.mutex);
+    return subscribed;
+}
+
 bool buddy_ble_is_generation_secure(uint32_t expected_generation)
 {
     bool matches;
@@ -1689,6 +1838,8 @@ esp_err_t buddy_ble_delete_bonds(void)
     s_ble.secure = false;
     s_ble.notify_subscribed = false;
     s_ble.subscription_generation = 0;
+    s_ble.audio_notify_subscribed = false;
+    s_ble.audio_subscription_generation = 0;
     if (reset_attempts) {
         s_ble.delete_bonds_result = 0;
         s_ble.delete_attempts = 0;

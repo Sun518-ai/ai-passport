@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI Passport Recorder</string>
+    <string name="notification_channel_name">AI Passport BLE Recorder</string>
+    <string name="notification_channel_desc">Maintains the BLE link and streams voice recordings from AI Passport.</string>
+</resources>

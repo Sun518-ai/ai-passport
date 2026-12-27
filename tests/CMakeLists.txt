@@ -73,3 +73,28 @@ add_executable(test_buddy_text_layout test_buddy_text_layout.c
 target_include_directories(test_buddy_text_layout PRIVATE ../main)
 target_compile_options(test_buddy_text_layout PRIVATE -Wall -Wextra -Werror)
 add_test(NAME buddy_text_layout COMMAND test_buddy_text_layout)
+
+add_executable(test_recorder_adpcm test_recorder_adpcm.c ../main/recorder_adpcm.c)
+target_include_directories(test_recorder_adpcm PRIVATE ../main)
+target_compile_options(test_recorder_adpcm PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(test_recorder_adpcm PRIVATE m)
+add_test(NAME recorder_adpcm COMMAND test_recorder_adpcm)
+
+add_executable(test_recorder_ring test_recorder_ring.c ../main/recorder_ring.c)
+target_include_directories(test_recorder_ring PRIVATE ../main)
+target_compile_options(test_recorder_ring PRIVATE -Wall -Wextra -Werror)
+add_test(NAME recorder_ring COMMAND test_recorder_ring)
+
+add_executable(test_recorder_protocol test_recorder_protocol.c ../main/recorder_protocol.c
+               ${BUDDY_CJSON_SOURCE})
+target_include_directories(test_recorder_protocol PRIVATE ../main ${BUDDY_CJSON_DIR})
+target_compile_options(test_recorder_protocol PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(test_recorder_protocol PRIVATE m)
+add_test(NAME recorder_protocol COMMAND test_recorder_protocol)
+
+add_executable(test_recorder_state test_recorder_state.c ../main/recorder_state.c
+               ../main/recorder_protocol.c ${BUDDY_CJSON_SOURCE})
+target_include_directories(test_recorder_state PRIVATE ../main ${BUDDY_CJSON_DIR})
+target_compile_options(test_recorder_state PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(test_recorder_state PRIVATE m)
+add_test(NAME recorder_state COMMAND test_recorder_state)

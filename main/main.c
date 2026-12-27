@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -9,985 +10,828 @@
 #include "freertos/task.h"
 
 #include "esp_log.h"
-#include "esp_mac.h"
-#include "esp_system.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
+#include "bsp_audio.h"
 #include "bsp_battery.h"
 #include "bsp_button.h"
 #include "bsp_display.h"
 #include "bsp_i2c.h"
 #include "bsp_pins.h"
-#include "buddy_app_logic.h"
 #include "buddy_ble.h"
-#include "buddy_orchestrator.h"
-#include "buddy_protocol.h"
-#include "buddy_settings.h"
-#include "buddy_state.h"
-#include "buddy_ui.h"
+#include "cheer_audio.h"
+#include "recorder_adpcm.h"
+#include "recorder_protocol.h"
+#include "recorder_ring.h"
+#include "recorder_state.h"
+#include "recorder_ui.h"
 
-#define BUDDY_CRITICAL_QUEUE_DEPTH 1U
-#define BUDDY_BUTTON_QUEUE_DEPTH 4U
-#define BUDDY_RX_NORMAL_QUEUE_DEPTH 1U
-#define BUDDY_RX_SLOT_COUNT 6U
-/* Priority may consume the entire shared pool after evicting the normal slot. */
-#define BUDDY_RX_PRIORITY_QUEUE_DEPTH BUDDY_RX_SLOT_COUNT
-#define BUDDY_APP_STACK_SIZE 12288U
-#define BUDDY_APP_PRIORITY 5U
-#define BUDDY_APP_TICK_MS 100U
-#define BUDDY_BATTERY_SAMPLE_MS 10000ULL
-#define BUDDY_SETTINGS_SERVICE_MS 1000ULL
-
-typedef enum {
-    BUDDY_CONTROL_KEY,
-    BUDDY_CONTROL_BLE_CONNECTED,
-    BUDDY_CONTROL_BLE_DISCONNECTED,
-    BUDDY_CONTROL_BLE_PASSKEY,
-    BUDDY_CONTROL_BLE_ENCRYPTION,
-    BUDDY_CONTROL_BOND_DELETE_RESULT,
-} buddy_control_type_t;
+#define RECORDER_CTRL_QUEUE_DEPTH 16U
+#define RECORDER_RX_QUEUE_DEPTH 4U
+#define RECORDER_APP_STACK_SIZE 8192U
+#define RECORDER_CAPTURE_STACK_SIZE 4096U
+#define RECORDER_TX_STACK_SIZE 4096U
+#define RECORDER_APP_PRIORITY 4U
+#define RECORDER_TX_PRIORITY 5U
+#define RECORDER_CAPTURE_PRIORITY 6U
+#define RECORDER_APP_TICK_MS 100U
+#define RECORDER_BATTERY_SAMPLE_MS 10000ULL
+#define RECORDER_STATUS_REPORT_MS 1000ULL
+#define RECORDER_OVERFLOW_CONSECUTIVE_LIMIT 40U
+#define RECORDER_STOP_DRAIN_MS 150U
 
 typedef struct {
-    buddy_control_type_t type;
-    union {
-        struct {
-            bsp_btn_t button;
-            bsp_btn_ev_t event;
-            uint32_t view_generation;
-            buddy_page_t page;
-            buddy_confirmation_t confirmation;
-            buddy_settings_item_t settings_selection;
-            buddy_menu_item_t menu_selection;
-            buddy_reset_item_t reset_selection;
-            bool menu_open;
-            bool reset_open;
-            bool approval_visible;
-            bool passkey_visible;
-            bool ble_enabled;
-            uint32_t sensitive_connection_generation;
-            char prompt_id[BUDDY_PROMPT_ID_MAX];
-        } key;
-        struct {
-            uint32_t passkey;
-            uint32_t connection_generation;
-            int status;
-            bool secure;
-            bool success;
-        } ble;
-    } data;
-} buddy_control_event_t;
-
-typedef struct {
-    uint32_t generation;
-    buddy_page_t page;
-    buddy_confirmation_t confirmation;
-    buddy_settings_item_t settings_selection;
-    buddy_menu_item_t menu_selection;
-    buddy_reset_item_t reset_selection;
-    bool menu_open;
-    bool reset_open;
-    bool approval_visible;
-    bool passkey_visible;
-    bool ble_enabled;
-    uint32_t sensitive_connection_generation;
-    char prompt_id[BUDDY_PROMPT_ID_MAX];
-    char prompt_tool[BUDDY_TOOL_MAX];
-    char prompt_hint[BUDDY_HINT_MAX];
-} buddy_rendered_view_t;
-
-typedef struct {
-    char data[BUDDY_JSON_LINE_MAX + 1U];
+    char data[RECORDER_JSON_LINE_MAX + 1U];
     size_t length;
     uint32_t connection_generation;
-    bool in_use;
-} buddy_rx_slot_t;
+} recorder_rx_item_t;
 
-static const char *const TAG = "buddy_app";
-static QueueHandle_t s_link_queue;
-static QueueHandle_t s_passkey_queue;
-static QueueHandle_t s_security_queue;
-static QueueHandle_t s_bond_queue;
-static QueueHandle_t s_button_queue;
-static QueueHandle_t s_rx_normal_queue;
-static QueueHandle_t s_rx_priority_queue;
+static const char *const TAG = "recorder_app";
+
+static QueueHandle_t s_event_queue;
+static QueueHandle_t s_rx_queue;
 static TaskHandle_t s_app_task_handle;
-static buddy_rx_slot_t s_rx_slots[BUDDY_RX_SLOT_COUNT];
-static portMUX_TYPE s_rx_pool_lock = portMUX_INITIALIZER_UNLOCKED;
-static portMUX_TYPE s_view_lock = portMUX_INITIALIZER_UNLOCKED;
-static buddy_rendered_view_t s_rendered_view;
-static buddy_settings_snapshot_t s_initial_settings;
-static bool s_initial_battery_available;
-static atomic_bool s_ble_initialized;
-static atomic_bool s_app_ready;
-static atomic_uint s_control_coalesced;
-static atomic_uint s_button_dropped;
-static atomic_uint s_rx_normal_coalesced;
-static atomic_uint s_rx_priority_evicted;
-static atomic_uint s_rx_dropped;
+static TaskHandle_t s_capture_task_handle;
+static TaskHandle_t s_tx_task_handle;
+static TaskHandle_t s_muyu_audio_task_handle;
 
-static uint64_t buddy_now_ms(void)
+#define MUYU_TONE_SAMPLES 2880U /* 180 ms @ 16 kHz */
+#define AUDIO_NOTIFY_MUYU_BIT (1UL << 0)
+#define AUDIO_NOTIFY_CHEER_BIT (1UL << 1)
+#define AUDIO_NOTIFY_WEEKLY_BIT (1UL << 2)
+#define AUDIO_NOTIFY_SPK_BIT (1UL << 3)
+#define SPK_RING_CAPACITY 32U
+#define SPK_PREBUFFER_FRAMES 6U
+#define SPK_PREBUFFER_MAX_WAIT_MS 180U
+#define SPK_UNDERRUN_WAIT_MS 160U
+static int16_t s_muyu_tone[MUYU_TONE_SAMPLES];
+static int16_t s_cheer_pcm[RECORDER_AUDIO_FRAME_SAMPLES];
+static uint8_t s_spk_ring[SPK_RING_CAPACITY][RECORDER_AUDIO_FRAME_BYTES];
+static uint8_t s_spk_frame_tmp[RECORDER_AUDIO_FRAME_BYTES];
+static size_t s_spk_head;
+static size_t s_spk_tail;
+static size_t s_spk_count;
+static portMUX_TYPE s_spk_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Static audio pipeline buffers (zero heap fragmentation). */
+static recorder_ring_t s_audio_ring;
+static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
+static int16_t s_capture_pcm[RECORDER_AUDIO_FRAME_SAMPLES];
+static uint8_t s_capture_frame[RECORDER_AUDIO_FRAME_BYTES];
+static uint8_t s_tx_frame[RECORDER_AUDIO_FRAME_BYTES];
+static recorder_adpcm_state_t s_adpcm_state;
+
+static atomic_bool s_audio_ready;
+static atomic_bool s_spk_playing;
+static atomic_bool s_battery_ready;
+static atomic_bool s_capture_active;
+static atomic_bool s_capture_first_frame;
+static atomic_bool s_capture_resumed_flag;
+static atomic_bool s_capture_bookmark_flag;
+static atomic_uint s_capture_session_id;
+static atomic_uint s_capture_generation;
+static atomic_uint s_capture_seq;
+static atomic_uint s_capture_total_frames;
+static atomic_uint s_capture_audio_level;
+
+static uint64_t recorder_now_ms(void)
 {
     return (uint64_t)esp_timer_get_time() / 1000ULL;
 }
 
-static void buddy_copy_text(char *destination, size_t destination_size, const char *source)
+static void recorder_post_event(const recorder_event_t *event)
 {
-    size_t length = 0;
-
-    if (destination_size == 0U) {
+    if (s_event_queue == NULL || event == NULL) {
         return;
     }
-    if (source != NULL) {
-        while (length + 1U < destination_size && source[length] != '\0') {
-            ++length;
-        }
-        memcpy(destination, source, length);
-    }
-    destination[length] = '\0';
-}
-
-static void buddy_default_name(char name[BUDDY_NAME_MAX])
-{
-    uint8_t mac[6];
-
-    if (esp_read_mac(mac, ESP_MAC_BT) == ESP_OK) {
-        (void)snprintf(name, BUDDY_NAME_MAX, "Claude-%02X%02X%02X", mac[3], mac[4], mac[5]);
-    } else {
-        buddy_copy_text(name, BUDDY_NAME_MAX, "Claude-Buddy");
+    if (xQueueSend(s_event_queue, event, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Event queue full, dropping event type %d", (int)event->type);
     }
 }
 
-static buddy_rx_slot_t *buddy_rx_slot_acquire(void)
+static void on_key(bsp_btn_t button, bsp_btn_ev_t ev, void *context)
 {
-    buddy_rx_slot_t *slot = NULL;
-    unsigned index;
-
-    taskENTER_CRITICAL(&s_rx_pool_lock);
-    for (index = 0; index < BUDDY_RX_SLOT_COUNT; ++index) {
-        if (!s_rx_slots[index].in_use) {
-            s_rx_slots[index].in_use = true;
-            slot = &s_rx_slots[index];
-            break;
-        }
-    }
-    taskEXIT_CRITICAL(&s_rx_pool_lock);
-    return slot;
-}
-
-static void buddy_rx_slot_release(buddy_rx_slot_t *slot)
-{
-    if (slot == NULL) {
-        return;
-    }
-    taskENTER_CRITICAL(&s_rx_pool_lock);
-    slot->length = 0;
-    slot->connection_generation = 0;
-    slot->data[0] = '\0';
-    slot->in_use = false;
-    taskEXIT_CRITICAL(&s_rx_pool_lock);
-}
-
-static void buddy_count(atomic_uint *counter)
-{
-    (void)atomic_fetch_add_explicit(counter, 1U, memory_order_relaxed);
-}
-
-static void buddy_notify_app(void)
-{
-    if (s_app_task_handle != NULL &&
-        atomic_load_explicit(&s_app_ready, memory_order_acquire)) {
-        xTaskNotifyGive(s_app_task_handle);
-    }
-}
-
-static void buddy_queue_critical(QueueHandle_t queue,
-                                 const buddy_control_event_t *event)
-{
-    BaseType_t queued;
-
-    if (queue == NULL || event == NULL) {
-        return;
-    }
-    if (uxQueueMessagesWaiting(queue) != 0U) {
-        buddy_count(&s_control_coalesced);
-    }
-    queued = xQueueOverwrite(queue, event);
-    configASSERT(queued == pdPASS);
-    (void)queued;
-    buddy_notify_app();
-}
-
-static bool buddy_rx_evict(QueueHandle_t queue)
-{
-    buddy_rx_slot_t *evicted = NULL;
-
-    if (xQueueReceive(queue, &evicted, 0) != pdTRUE || evicted == NULL) {
-        return false;
-    }
-    buddy_rx_slot_release(evicted);
-    return true;
-}
-
-static void buddy_apply_rx_retry_counts(const buddy_app_rx_retry_state_t *retry)
-{
-    if (retry->normal_evictions != 0U) {
-        (void)atomic_fetch_add_explicit(&s_rx_normal_coalesced,
-                                        retry->normal_evictions,
-                                        memory_order_relaxed);
-    }
-    if (retry->priority_evictions != 0U) {
-        (void)atomic_fetch_add_explicit(&s_rx_priority_evicted,
-                                        retry->priority_evictions,
-                                        memory_order_relaxed);
-    }
-}
-
-static void buddy_queue_rx_line(const buddy_ble_event_t *event)
-{
-    if (event->data.rx_line.data == NULL || event->data.rx_line.length == 0U) {
-        buddy_count(&s_rx_dropped);
-        return;
-    }
-    buddy_app_rx_class_t classification =
-        buddy_app_classify_rx(event->data.rx_line.data, event->data.rx_line.length);
-    QueueHandle_t target = classification == BUDDY_APP_RX_NORMAL_HEARTBEAT
-                               ? s_rx_normal_queue
-                               : s_rx_priority_queue;
-    buddy_app_rx_retry_state_t retry;
-    buddy_rx_slot_t *slot = buddy_rx_slot_acquire();
-    buddy_app_rx_overflow_action_t overflow;
-
-    buddy_app_rx_retry_init(&retry, classification);
-    for (;;) {
-        bool normal_pending = uxQueueMessagesWaiting(s_rx_normal_queue) != 0U;
-        UBaseType_t priority_count = uxQueueMessagesWaiting(s_rx_priority_queue);
-        bool evicted;
-
-        overflow = buddy_app_rx_retry_next(
-            &retry, slot != NULL, normal_pending, priority_count != 0U,
-            priority_count >= BUDDY_RX_PRIORITY_QUEUE_DEPTH);
-        if (overflow == BUDDY_APP_RX_ENQUEUE) {
-            break;
-        }
-        if (overflow == BUDDY_APP_RX_DROP) {
-            if (slot != NULL) {
-                buddy_rx_slot_release(slot);
-            }
-            buddy_apply_rx_retry_counts(&retry);
-            buddy_count(&s_rx_dropped);
-            return;
-        }
-        evicted = buddy_rx_evict(
-            overflow == BUDDY_APP_RX_REPLACE_NORMAL ? s_rx_normal_queue
-                                                    : s_rx_priority_queue);
-        buddy_app_rx_retry_record_eviction(&retry, overflow, evicted);
-        if (slot == NULL) {
-            slot = buddy_rx_slot_acquire();
-        }
-    }
-    memcpy(slot->data, event->data.rx_line.data, event->data.rx_line.length);
-    slot->data[event->data.rx_line.length] = '\0';
-    slot->length = event->data.rx_line.length;
-    slot->connection_generation = event->data.rx_line.connection_generation;
-    if (xQueueSend(target, &slot, 0) == pdTRUE) {
-        buddy_apply_rx_retry_counts(&retry);
-        buddy_notify_app();
-        return;
-    }
-
-    /* The app may race the initial snapshot; retain the newest item once. */
-    if (classification == BUDDY_APP_RX_NORMAL_HEARTBEAT) {
-        overflow = BUDDY_APP_RX_REPLACE_NORMAL;
-        buddy_app_rx_retry_record_eviction(
-            &retry, overflow, buddy_rx_evict(s_rx_normal_queue));
-    } else {
-        overflow = BUDDY_APP_RX_REPLACE_OLDEST_PRIORITY;
-        buddy_app_rx_retry_record_eviction(
-            &retry, overflow, buddy_rx_evict(s_rx_priority_queue));
-    }
-    if (xQueueSend(target, &slot, 0) != pdTRUE) {
-        buddy_rx_slot_release(slot);
-        buddy_apply_rx_retry_counts(&retry);
-        buddy_count(&s_rx_dropped);
-    } else {
-        buddy_apply_rx_retry_counts(&retry);
-        buddy_notify_app();
-    }
-}
-
-static void on_key(bsp_btn_t button, bsp_btn_ev_t event, void *context)
-{
-    buddy_control_event_t control = {0};
+    recorder_event_t event = {0};
 
     (void)context;
-    if ((event != BSP_BTN_CLICK && event != BSP_BTN_LONG) || s_button_queue == NULL) {
-        return;
-    }
-    control.type = BUDDY_CONTROL_KEY;
-    control.data.key.button = button;
-    control.data.key.event = event;
-    taskENTER_CRITICAL(&s_view_lock);
-    control.data.key.view_generation = s_rendered_view.generation;
-    control.data.key.page = s_rendered_view.page;
-    control.data.key.confirmation = s_rendered_view.confirmation;
-    control.data.key.settings_selection = s_rendered_view.settings_selection;
-    control.data.key.menu_selection = s_rendered_view.menu_selection;
-    control.data.key.reset_selection = s_rendered_view.reset_selection;
-    control.data.key.menu_open = s_rendered_view.menu_open;
-    control.data.key.reset_open = s_rendered_view.reset_open;
-    control.data.key.approval_visible = s_rendered_view.approval_visible;
-    control.data.key.passkey_visible = s_rendered_view.passkey_visible;
-    control.data.key.ble_enabled = s_rendered_view.ble_enabled;
-    control.data.key.sensitive_connection_generation =
-        s_rendered_view.sensitive_connection_generation;
-    memcpy(control.data.key.prompt_id, s_rendered_view.prompt_id,
-           sizeof(control.data.key.prompt_id));
-    taskEXIT_CRITICAL(&s_view_lock);
-    if (xQueueSend(s_button_queue, &control, 0) != pdTRUE) {
-        buddy_count(&s_button_dropped);
+    if (ev == BSP_BTN_CLICK) {
+        event.type = RECORDER_EVENT_KEY_CLICK;
+    } else if (ev == BSP_BTN_DOUBLE) {
+        event.type = RECORDER_EVENT_KEY_DOUBLE;
+    } else if (ev == BSP_BTN_LONG) {
+        event.type = RECORDER_EVENT_KEY_LONG;
     } else {
-        buddy_notify_app();
-    }
-}
-
-static void on_ble_event(const buddy_ble_event_t *event, void *context)
-{
-    buddy_control_event_t control = {0};
-
-    (void)context;
-    if (event == NULL) {
-        return;
-    }
-    if (event->type == BUDDY_BLE_EVENT_RX_LINE) {
-        if (event->data.rx_line.length > BUDDY_JSON_LINE_MAX) {
-            buddy_count(&s_rx_dropped);
-            return;
-        }
-        buddy_queue_rx_line(event);
         return;
     }
 
-    switch (event->type) {
-    case BUDDY_BLE_EVENT_CONNECTED:
-        control.type = BUDDY_CONTROL_BLE_CONNECTED;
-        control.data.ble.connection_generation =
-            event->data.connected.connection_generation;
-        buddy_queue_critical(s_link_queue, &control);
-        break;
-    case BUDDY_BLE_EVENT_DISCONNECTED:
-        control.type = BUDDY_CONTROL_BLE_DISCONNECTED;
-        control.data.ble.status = event->data.disconnected.reason;
-        control.data.ble.connection_generation =
-            event->data.disconnected.connection_generation;
-        buddy_queue_critical(s_link_queue, &control);
-        break;
-    case BUDDY_BLE_EVENT_PASSKEY:
-        control.type = BUDDY_CONTROL_BLE_PASSKEY;
-        control.data.ble.passkey = event->data.passkey.value;
-        control.data.ble.connection_generation =
-            event->data.passkey.connection_generation;
-        buddy_queue_critical(s_passkey_queue, &control);
-        break;
-    case BUDDY_BLE_EVENT_ENCRYPTION:
-        control.type = BUDDY_CONTROL_BLE_ENCRYPTION;
-        control.data.ble.status = event->data.encryption.status;
-        control.data.ble.connection_generation =
-            event->data.encryption.connection_generation;
-        control.data.ble.secure = event->data.encryption.status == 0 &&
-                                  event->data.encryption.encrypted &&
-                                  event->data.encryption.authenticated &&
-                                  event->data.encryption.bonded;
-        buddy_queue_critical(s_security_queue, &control);
-        break;
-    case BUDDY_BLE_EVENT_BOND_DELETE_RESULT:
-        control.type = BUDDY_CONTROL_BOND_DELETE_RESULT;
-        control.data.ble.status = event->data.bond_delete_result.status;
-        control.data.ble.success = event->data.bond_delete_result.success;
-        buddy_queue_critical(s_bond_queue, &control);
-        break;
-    case BUDDY_BLE_EVENT_RX_LINE:
-        return;
-    }
-}
-
-static bool buddy_key_matches_rendered_view(const buddy_control_event_t *control)
-{
-    bool matches;
-
-    taskENTER_CRITICAL(&s_view_lock);
-    matches = control->data.key.view_generation != 0U &&
-              control->data.key.view_generation == s_rendered_view.generation;
-    taskEXIT_CRITICAL(&s_view_lock);
-    return matches;
-}
-
-static bool buddy_key_matches_state(const buddy_control_event_t *control,
-                                    const buddy_state_t *state)
-{
-    if (control->data.key.passkey_visible) {
-        return false;
-    }
-    if (control->data.key.confirmation != BUDDY_CONFIRM_NONE) {
-        return state->confirmation == control->data.key.confirmation &&
-               state->confirmation_connection_generation ==
-                   control->data.key.sensitive_connection_generation;
-    }
-    if (control->data.key.approval_visible) {
-        return state->confirmation == BUDDY_CONFIRM_NONE && !state->passkey_visible &&
-               strcmp(state->prompt.id, control->data.key.prompt_id) == 0 &&
-               state->prompt_connection_generation ==
-                   control->data.key.sensitive_connection_generation;
-    }
-    return state->confirmation == BUDDY_CONFIRM_NONE && !state->passkey_visible &&
-           state->prompt.id[0] == '\0' && state->page == control->data.key.page &&
-           state->menu_open == control->data.key.menu_open &&
-           (!state->menu_open || state->menu_selection == control->data.key.menu_selection) &&
-           state->reset_open == control->data.key.reset_open &&
-           (!state->reset_open || state->reset_selection == control->data.key.reset_selection) &&
-           (state->page != BUDDY_PAGE_SETTINGS ||
-            (state->settings_selection == control->data.key.settings_selection &&
-             (state->settings_selection != BUDDY_SETTINGS_BLE ||
-              state->settings.ble_enabled == control->data.key.ble_enabled)));
-}
-
-static bool buddy_translate_key(const buddy_control_event_t *control, buddy_event_t *event)
-{
-    if (control == NULL || event == NULL || control->type != BUDDY_CONTROL_KEY) {
-        return false;
-    }
-    memset(event, 0, sizeof(*event));
-    switch (control->data.key.button) {
+    switch (button) {
     case BSP_BTN_UP:
-        event->key = BUDDY_KEY_UP;
+        event.key = RECORDER_KEY_UP;
         break;
     case BSP_BTN_DOWN:
-        event->key = BUDDY_KEY_DOWN;
+        event.key = RECORDER_KEY_DOWN;
         break;
     case BSP_BTN_OK:
-        event->key = BUDDY_KEY_OK;
+        event.key = RECORDER_KEY_OK;
         break;
     default:
-        return false;
+        return;
     }
-    if (control->data.key.event == BSP_BTN_CLICK) {
-        event->type = BUDDY_EVENT_KEY_CLICK;
-    } else if (control->data.key.event == BSP_BTN_LONG) {
-        event->type = BUDDY_EVENT_KEY_LONG;
-    } else {
-        return false;
+    recorder_post_event(&event);
+}
+
+static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
+{
+    recorder_event_t event = {0};
+
+    (void)context;
+    if (ble_event == NULL) {
+        return;
     }
 
-    if (control->data.key.approval_visible && control->data.key.prompt_id[0] != '\0') {
-        event->has_observed_prompt_id = true;
-        buddy_copy_text(event->observed_prompt_id, sizeof(event->observed_prompt_id),
-                        control->data.key.prompt_id);
-        event->observed_prompt_id_length = strlen(event->observed_prompt_id);
-    } else if (event->type == BUDDY_EVENT_KEY_CLICK && event->key == BUDDY_KEY_OK) {
-        event->has_observed_prompt_id = true;
+    switch (ble_event->type) {
+    case BUDDY_BLE_EVENT_CONNECTED:
+        event.type = RECORDER_EVENT_BLE_CONNECTED;
+        event.connection_generation = ble_event->data.connected.connection_generation;
+        recorder_post_event(&event);
+        break;
+
+    case BUDDY_BLE_EVENT_DISCONNECTED:
+        atomic_store_explicit(&s_capture_active, false, memory_order_release);
+        event.type = RECORDER_EVENT_BLE_DISCONNECTED;
+        event.status = ble_event->data.disconnected.reason;
+        event.connection_generation = ble_event->data.disconnected.connection_generation;
+        recorder_post_event(&event);
+        break;
+
+    case BUDDY_BLE_EVENT_PASSKEY:
+        event.type = RECORDER_EVENT_BLE_PASSKEY;
+        event.passkey = ble_event->data.passkey.value;
+        event.connection_generation = ble_event->data.passkey.connection_generation;
+        recorder_post_event(&event);
+        break;
+
+    case BUDDY_BLE_EVENT_ENCRYPTION:
+        event.type = RECORDER_EVENT_BLE_ENCRYPTION;
+        event.status = ble_event->data.encryption.status;
+        event.connection_generation = ble_event->data.encryption.connection_generation;
+        event.secure = ble_event->data.encryption.status == 0 &&
+                       ble_event->data.encryption.encrypted &&
+                       ble_event->data.encryption.authenticated &&
+                       ble_event->data.encryption.bonded;
+        recorder_post_event(&event);
+        break;
+
+    case BUDDY_BLE_EVENT_BOND_DELETE_RESULT:
+        event.type = RECORDER_EVENT_BOND_DELETE_RESULT;
+        event.status = ble_event->data.bond_delete_result.status;
+        event.success = ble_event->data.bond_delete_result.success;
+        recorder_post_event(&event);
+        break;
+
+    case BUDDY_BLE_EVENT_RX_LINE:
+        if (s_rx_queue != NULL && ble_event->data.rx_line.data != NULL &&
+            ble_event->data.rx_line.length > 0U &&
+            ble_event->data.rx_line.length <= RECORDER_JSON_LINE_MAX) {
+            recorder_rx_item_t item = {0};
+            memcpy(item.data, ble_event->data.rx_line.data, ble_event->data.rx_line.length);
+            item.data[ble_event->data.rx_line.length] = '\0';
+            item.length = ble_event->data.rx_line.length;
+            item.connection_generation = ble_event->data.rx_line.connection_generation;
+            if (xQueueSend(s_rx_queue, &item, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "RX queue full, dropping control line");
+            }
+        }
+        break;
+
+    case BUDDY_BLE_EVENT_AUDIO_RX:
+        if (ble_event->data.audio_rx.data != NULL &&
+            ble_event->data.audio_rx.length == RECORDER_AUDIO_FRAME_BYTES) {
+            bool pushed = false;
+            taskENTER_CRITICAL(&s_spk_lock);
+            if (s_spk_count < SPK_RING_CAPACITY) {
+                memcpy(s_spk_ring[s_spk_head], ble_event->data.audio_rx.data,
+                       RECORDER_AUDIO_FRAME_BYTES);
+                s_spk_head = (s_spk_head + 1U) % SPK_RING_CAPACITY;
+                ++s_spk_count;
+                pushed = true;
+            }
+            taskEXIT_CRITICAL(&s_spk_lock);
+            if (pushed && s_muyu_audio_task_handle != NULL) {
+                (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_SPK_BIT, eSetBits);
+            }
+        }
+        break;
+    }
+}
+
+static void recorder_ring_locked_reset(void)
+{
+    taskENTER_CRITICAL(&s_ring_lock);
+    recorder_ring_reset(&s_audio_ring);
+    taskEXIT_CRITICAL(&s_ring_lock);
+}
+
+static void recorder_ring_locked_stats(uint8_t *out_fill_pct, uint32_t *out_dropped,
+                                       size_t *out_count)
+{
+    taskENTER_CRITICAL(&s_ring_lock);
+    if (out_fill_pct != NULL) {
+        *out_fill_pct = recorder_ring_fill_percent(&s_audio_ring);
+    }
+    if (out_dropped != NULL) {
+        *out_dropped = recorder_ring_dropped_count(&s_audio_ring);
+    }
+    if (out_count != NULL) {
+        *out_count = recorder_ring_count(&s_audio_ring);
+    }
+    taskEXIT_CRITICAL(&s_ring_lock);
+}
+
+static void recorder_capture_task(void *context)
+{
+    uint32_t consecutive_drops = 0U;
+
+    (void)context;
+    for (;;) {
+        if (!atomic_load_explicit(&s_capture_active, memory_order_acquire)) {
+            consecutive_drops = 0U;
+            atomic_store_explicit(&s_capture_audio_level, 0U, memory_order_relaxed);
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        if (bsp_audio_read(s_capture_pcm, sizeof(s_capture_pcm)) != ESP_OK) {
+            recorder_event_t err_event = {.type = RECORDER_EVENT_AUDIO_ERROR};
+            atomic_store_explicit(&s_capture_active, false, memory_order_release);
+            recorder_post_event(&err_event);
+            continue;
+        }
+
+        if (!atomic_load_explicit(&s_capture_active, memory_order_acquire)) {
+            continue;
+        }
+
+        uint8_t level = recorder_pcm_rms_level(s_capture_pcm, RECORDER_AUDIO_FRAME_SAMPLES);
+        uint8_t flags = 0U;
+        uint16_t seq = (uint16_t)atomic_load_explicit(&s_capture_seq, memory_order_relaxed);
+        uint16_t session_id =
+            (uint16_t)atomic_load_explicit(&s_capture_session_id, memory_order_relaxed);
+        bool pushed;
+
+        atomic_store_explicit(&s_capture_audio_level, level, memory_order_relaxed);
+
+        if (atomic_exchange_explicit(&s_capture_first_frame, false, memory_order_acq_rel)) {
+            recorder_adpcm_init(&s_adpcm_state);
+            flags |= RECORDER_FRAME_FLAG_FIRST;
+        }
+        if (atomic_exchange_explicit(&s_capture_resumed_flag, false, memory_order_acq_rel)) {
+            flags |= RECORDER_FRAME_FLAG_RESUMED;
+        }
+        if (atomic_exchange_explicit(&s_capture_bookmark_flag, false, memory_order_acq_rel)) {
+            flags |= RECORDER_FRAME_FLAG_BOOKMARK;
+        }
+
+        if (!recorder_adpcm_encode_frame(&s_adpcm_state, seq, session_id, flags,
+                                         s_capture_pcm, s_capture_frame)) {
+            recorder_event_t err_event = {.type = RECORDER_EVENT_AUDIO_ERROR};
+            atomic_store_explicit(&s_capture_active, false, memory_order_release);
+            recorder_post_event(&err_event);
+            continue;
+        }
+
+        atomic_store_explicit(&s_capture_seq, (uint16_t)(seq + 1U), memory_order_relaxed);
+        (void)atomic_fetch_add_explicit(&s_capture_total_frames, 1U, memory_order_relaxed);
+
+        taskENTER_CRITICAL(&s_ring_lock);
+        pushed = recorder_ring_push(&s_audio_ring, s_capture_frame);
+        taskEXIT_CRITICAL(&s_ring_lock);
+
+        if (pushed) {
+            consecutive_drops = 0U;
+            if (s_tx_task_handle != NULL) {
+                xTaskNotifyGive(s_tx_task_handle);
+            }
+        } else {
+            ++consecutive_drops;
+            if (consecutive_drops >= RECORDER_OVERFLOW_CONSECUTIVE_LIMIT) {
+                recorder_event_t ovf_event = {.type = RECORDER_EVENT_OVERFLOW};
+                atomic_store_explicit(&s_capture_active, false, memory_order_release);
+                recorder_post_event(&ovf_event);
+            }
+        }
+    }
+}
+
+static void recorder_tx_task(void *context)
+{
+    (void)context;
+    for (;;) {
+        bool have_frame;
+        uint32_t generation;
+        esp_err_t err;
+
+        taskENTER_CRITICAL(&s_ring_lock);
+        have_frame = recorder_ring_peek(&s_audio_ring, s_tx_frame);
+        taskEXIT_CRITICAL(&s_ring_lock);
+
+        if (!have_frame) {
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        generation = atomic_load_explicit(&s_capture_generation, memory_order_acquire);
+        err = buddy_ble_send_audio_for_generation(s_tx_frame, RECORDER_AUDIO_FRAME_BYTES,
+                                                  generation);
+        if (err == ESP_OK) {
+            taskENTER_CRITICAL(&s_ring_lock);
+            (void)recorder_ring_discard(&s_audio_ring);
+            taskEXIT_CRITICAL(&s_ring_lock);
+        } else if (err == ESP_ERR_NO_MEM) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        } else {
+            /* Link not subscribed or disconnected; avoid spinning. */
+            if (!atomic_load_explicit(&s_capture_active, memory_order_acquire)) {
+                recorder_ring_locked_reset();
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(15));
+            }
+        }
+    }
+}
+
+static bool recorder_send_control_json(const char *json, size_t len, uint32_t generation)
+{
+    esp_err_t err = buddy_ble_send_for_generation(json, len, generation);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Control TX failed: %s", esp_err_to_name(err));
+        return false;
     }
     return true;
 }
 
-static bool buddy_control_to_event(const buddy_control_event_t *control,
-                                   const buddy_state_t *state, buddy_event_t *event)
+static void muyu_nvs_load(recorder_state_t *state)
 {
-    memset(event, 0, sizeof(*event));
-    if (control->type == BUDDY_CONTROL_KEY) {
-        return buddy_key_matches_rendered_view(control) && buddy_key_matches_state(control, state) &&
-               buddy_translate_key(control, event);
-    }
-    switch (control->type) {
-    case BUDDY_CONTROL_BLE_CONNECTED:
-        event->type = BUDDY_EVENT_BLE_CONNECTED;
-        event->ble.connection_generation = control->data.ble.connection_generation;
-        break;
-    case BUDDY_CONTROL_BLE_DISCONNECTED:
-        event->type = BUDDY_EVENT_BLE_DISCONNECTED;
-        event->ble.status = control->data.ble.status;
-        event->ble.connection_generation = control->data.ble.connection_generation;
-        break;
-    case BUDDY_CONTROL_BLE_PASSKEY:
-        event->type = BUDDY_EVENT_BLE_PASSKEY;
-        event->ble.passkey = control->data.ble.passkey;
-        event->ble.connection_generation = control->data.ble.connection_generation;
-        break;
-    case BUDDY_CONTROL_BLE_ENCRYPTION:
-        event->type = BUDDY_EVENT_BLE_ENCRYPTION;
-        event->ble.status = control->data.ble.status;
-        event->ble.secure = control->data.ble.secure;
-        event->ble.connection_generation = control->data.ble.connection_generation;
-        break;
-    case BUDDY_CONTROL_BOND_DELETE_RESULT:
-        event->type = BUDDY_EVENT_BOND_DELETE_RESULT;
-        event->ble.status = control->data.ble.status;
-        event->ble.success = control->data.ble.success;
-        break;
-    case BUDDY_CONTROL_KEY:
-        return false;
-    }
-    return true;
-}
+    nvs_handle_t handle;
+    int32_t day_id = 0;
+    uint32_t today = 0U;
+    uint32_t unsynced = 0U;
 
-static void buddy_sample_battery(buddy_state_t *state)
-{
-    int percent;
-    int millivolts;
-
-    if (!s_initial_battery_available) {
-        state->battery_available = false;
+    if (nvs_open("muyu", NVS_READONLY, &handle) != ESP_OK) {
         return;
     }
-    percent = bsp_battery_soc();
-    millivolts = bsp_battery_mv();
-    if (percent < 0 || percent > 100 || millivolts < 0 || millivolts > UINT16_MAX) {
-        state->battery_available = false;
+    (void)nvs_get_i32(handle, "day", &day_id);
+    (void)nvs_get_u32(handle, "today", &today);
+    (void)nvs_get_u32(handle, "delta", &unsynced);
+    nvs_close(handle);
+    recorder_state_restore_muyu(state, day_id, today, unsynced);
+}
+
+static void muyu_nvs_save(const recorder_state_t *state)
+{
+    nvs_handle_t handle;
+
+    if (state == NULL || nvs_open("muyu", NVS_READWRITE, &handle) != ESP_OK) {
         return;
     }
-    state->battery_available = true;
-    state->battery_percent = (uint8_t)percent;
-    state->battery_mv = (uint16_t)millivolts;
+    (void)nvs_set_i32(handle, "day", state->muyu_day_id);
+    (void)nvs_set_u32(handle, "today", state->merit_count);
+    (void)nvs_set_u32(handle, "delta", state->muyu_unsynced_delta);
+    (void)nvs_commit(handle);
+    nvs_close(handle);
 }
 
-static void buddy_reset_transient_state(buddy_state_t *state, const char *message)
+static void recorder_execute_action(recorder_state_t *state, const recorder_action_t *action)
 {
-    buddy_settings_snapshot_t settings;
-    bool battery_available = state->battery_available;
-    uint8_t battery_percent = state->battery_percent;
-    uint16_t battery_mv = state->battery_mv;
+    char json[RECORDER_JSON_LINE_MAX];
+    size_t len = 0U;
 
-    if (buddy_settings_load(&settings) != ESP_OK) {
-        settings = state->settings;
+    if (action == NULL || action->type == RECORDER_ACTION_NONE) {
+        return;
     }
-    if (settings.name[0] == '\0') {
-        buddy_default_name(settings.name);
+
+    switch (action->type) {
+    case RECORDER_ACTION_START_RECORDING:
+        if (!atomic_load_explicit(&s_audio_ready, memory_order_acquire)) {
+            recorder_event_t err_event = {.type = RECORDER_EVENT_AUDIO_ERROR};
+            recorder_post_event(&err_event);
+            break;
+        }
+        recorder_ring_locked_reset();
+        atomic_store_explicit(&s_capture_session_id, action->session_id, memory_order_relaxed);
+        atomic_store_explicit(&s_capture_generation, action->connection_generation,
+                              memory_order_release);
+        atomic_store_explicit(&s_capture_seq, 0U, memory_order_relaxed);
+        atomic_store_explicit(&s_capture_total_frames, 0U, memory_order_relaxed);
+        atomic_store_explicit(&s_capture_first_frame, true, memory_order_release);
+        atomic_store_explicit(&s_capture_resumed_flag, false, memory_order_release);
+        atomic_store_explicit(&s_capture_bookmark_flag, false, memory_order_release);
+        if (recorder_protocol_format_start_mode(json, sizeof(json), &len, action->session_id,
+                                                action->rec_mode)) {
+            recorder_send_control_json(json, len, action->connection_generation);
+        }
+        atomic_store_explicit(&s_capture_active, true, memory_order_release);
+        if (s_capture_task_handle != NULL) {
+            xTaskNotifyGive(s_capture_task_handle);
+        }
+        break;
+
+    case RECORDER_ACTION_PAUSE_RECORDING:
+        atomic_store_explicit(&s_capture_active, false, memory_order_release);
+        if (recorder_protocol_format_pause(json, sizeof(json), &len, action->session_id)) {
+            recorder_send_control_json(json, len, action->connection_generation);
+        }
+        break;
+
+    case RECORDER_ACTION_RESUME_RECORDING:
+        atomic_store_explicit(&s_capture_resumed_flag, true, memory_order_release);
+        if (recorder_protocol_format_resume(json, sizeof(json), &len, action->session_id)) {
+            recorder_send_control_json(json, len, action->connection_generation);
+        }
+        atomic_store_explicit(&s_capture_active, true, memory_order_release);
+        if (s_capture_task_handle != NULL) {
+            xTaskNotifyGive(s_capture_task_handle);
+        }
+        break;
+
+    case RECORDER_ACTION_MARK:
+        atomic_store_explicit(&s_capture_bookmark_flag, true, memory_order_release);
+        if (recorder_protocol_format_mark(json, sizeof(json), &len, action->session_id,
+                                          action->seq, action->elapsed_ms)) {
+            recorder_send_control_json(json, len, action->connection_generation);
+        }
+        break;
+
+    case RECORDER_ACTION_STOP_RECORDING: {
+        uint64_t deadline = recorder_now_ms() + RECORDER_STOP_DRAIN_MS;
+        uint32_t dropped = 0U;
+        uint32_t total_frames;
+
+        atomic_store_explicit(&s_capture_active, false, memory_order_release);
+        while (recorder_now_ms() < deadline) {
+            size_t pending = 0U;
+            recorder_ring_locked_stats(NULL, &dropped, &pending);
+            if (pending == 0U ||
+                !buddy_ble_is_audio_subscribed(action->connection_generation)) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        recorder_ring_locked_stats(NULL, &dropped, NULL);
+        total_frames = atomic_load_explicit(&s_capture_total_frames, memory_order_relaxed);
+        state->total_frames = total_frames;
+        state->dropped_frames = dropped;
+        if (recorder_protocol_format_stop(json, sizeof(json), &len, action->session_id,
+                                          total_frames, dropped, action->stop_reason)) {
+            recorder_send_control_json(json, len, action->connection_generation);
+        }
+        recorder_ring_locked_reset();
+        break;
     }
-    buddy_state_init(state, &settings);
-    state->battery_available = battery_available;
-    state->battery_percent = battery_percent;
-    state->battery_mv = battery_mv;
-    state->ble_connected = buddy_ble_is_connected();
-    state->ble_encrypted = buddy_ble_is_encrypted();
-    buddy_copy_text(state->message, sizeof(state->message), message);
-}
 
-static esp_err_t buddy_ble_ensure_initialized(void)
-{
-    const buddy_ble_config_t config = {
-        .event_cb = on_ble_event,
-        .event_context = NULL,
-    };
-    esp_err_t err;
+    case RECORDER_ACTION_ABORT_RECORDING:
+        atomic_store_explicit(&s_capture_active, false, memory_order_release);
+        recorder_ring_locked_reset();
+        break;
 
-    if (atomic_load(&s_ble_initialized)) {
-        return ESP_OK;
+    case RECORDER_ACTION_UNPAIR:
+        atomic_store_explicit(&s_capture_active, false, memory_order_release);
+        recorder_ring_locked_reset();
+        if (buddy_ble_delete_bonds() != ESP_OK) {
+            recorder_event_t res = {
+                .type = RECORDER_EVENT_BOND_DELETE_RESULT,
+                .success = false,
+            };
+            recorder_post_event(&res);
+        }
+        break;
+
+    case RECORDER_ACTION_MUYU_TAP:
+        if (s_muyu_audio_task_handle != NULL) {
+            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_MUYU_BIT, eSetBits);
+        }
+        if (state->ble_secure && action->muyu_delta > 0U &&
+            recorder_protocol_format_muyu_tap(json, sizeof(json), &len,
+                                              action->muyu_delta, action->muyu_today)) {
+            if (recorder_send_control_json(json, len, action->connection_generation)) {
+                state->muyu_unsynced_delta = 0U;
+            }
+        }
+        muyu_nvs_save(state);
+        break;
+
+    case RECORDER_ACTION_MUYU_SYNC:
+        if (state->ble_secure && action->muyu_delta > 0U &&
+            recorder_protocol_format_muyu_tap(json, sizeof(json), &len,
+                                              action->muyu_delta, action->muyu_today)) {
+            if (recorder_send_control_json(json, len, action->connection_generation)) {
+                state->muyu_unsynced_delta = 0U;
+            }
+        }
+        muyu_nvs_save(state);
+        break;
+
+    case RECORDER_ACTION_MUYU_WEEKLY:
+        bsp_display_backlight(100);
+        if (s_muyu_audio_task_handle != NULL) {
+            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_WEEKLY_BIT, eSetBits);
+        }
+        break;
+
+    case RECORDER_ACTION_NOTE_ACK:
+        bsp_display_backlight(100);
+        if (s_muyu_audio_task_handle != NULL) {
+            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_MUYU_BIT, eSetBits);
+        }
+        break;
+
+    case RECORDER_ACTION_WORKFLOW_BOOK_ROOM:
+        bsp_display_backlight(100);
+        if (state->ble_secure &&
+            recorder_protocol_format_workflow(json, sizeof(json), &len, "book_room")) {
+            (void)recorder_send_control_json(json, len, action->connection_generation);
+        }
+        break;
+
+    case RECORDER_ACTION_CHEER:
+        bsp_display_backlight(100);
+        if (s_muyu_audio_task_handle != NULL) {
+            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_CHEER_BIT, eSetBits);
+        }
+        break;
+
+    case RECORDER_ACTION_NONE:
+        break;
     }
-    err = buddy_ble_init(&config);
-    if (err == ESP_OK) {
-        atomic_store(&s_ble_initialized, true);
+}
+
+static void muyu_tone_generate(void)
+{
+    uint32_t noise_state = 0x4D595955U;
+
+    for (size_t i = 0U; i < MUYU_TONE_SAMPLES; ++i) {
+        float t = (float)i / (float)RECORDER_AUDIO_SAMPLE_RATE;
+        float envelope = expf(-27.0f * t);
+        float body = 0.68f * sinf(6.28318530718f * 720.0f * t) +
+                     0.32f * sinf(6.28318530718f * 1170.0f * t) +
+                     0.16f * sinf(6.28318530718f * 1890.0f * t);
+        float attack = 0.0f;
+
+        if (i < (RECORDER_AUDIO_SAMPLE_RATE / 100U)) {
+            noise_state = noise_state * 1664525U + 1013904223U;
+            float noise = (float)((int32_t)(noise_state >> 16) - 32768) / 32768.0f;
+            attack = noise * 0.24f *
+                     (1.0f - (float)i / (float)(RECORDER_AUDIO_SAMPLE_RATE / 100U));
+        }
+
+        float sample = envelope * body + attack;
+        if (sample > 1.0f) {
+            sample = 1.0f;
+        }
+        if (sample < -1.0f) {
+            sample = -1.0f;
+        }
+        s_muyu_tone[i] = (int16_t)(sample * 11000.0f);
     }
-    return err;
 }
 
-static uint64_t buddy_queue_overflow_total(void)
+static void muyu_audio_task(void *arg)
 {
-    return (uint64_t)atomic_load_explicit(&s_control_coalesced, memory_order_relaxed) +
-           (uint64_t)atomic_load_explicit(&s_button_dropped, memory_order_relaxed) +
-           (uint64_t)atomic_load_explicit(&s_rx_normal_coalesced, memory_order_relaxed) +
-           (uint64_t)atomic_load_explicit(&s_rx_priority_evicted, memory_order_relaxed) +
-           (uint64_t)atomic_load_explicit(&s_rx_dropped, memory_order_relaxed);
-}
+    uint32_t bits = 0;
 
-static esp_err_t buddy_transport_start(void *context)
-{
-    (void)context;
-    return buddy_ble_start();
-}
+    (void)arg;
+    for (;;) {
+        if (xTaskNotifyWait(0U, UINT32_MAX, &bits, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (!atomic_load_explicit(&s_audio_ready, memory_order_acquire)) {
+            continue;
+        }
+        if ((bits & AUDIO_NOTIFY_SPK_BIT) != 0U) {
+            uint64_t wait_start = recorder_now_ms();
+            atomic_store_explicit(&s_spk_playing, true, memory_order_release);
+            /* Prebuffer a few frames before starting I2S playback to prevent BLE jitter clicks. */
+            while (recorder_now_ms() - wait_start < SPK_PREBUFFER_MAX_WAIT_MS) {
+                size_t cur_count;
+                taskENTER_CRITICAL(&s_spk_lock);
+                cur_count = s_spk_count;
+                taskEXIT_CRITICAL(&s_spk_lock);
+                if (cur_count >= SPK_PREBUFFER_FRAMES) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
 
-static esp_err_t buddy_transport_stop(void *context)
-{
-    (void)context;
-    return buddy_ble_stop();
-}
+            bsp_audio_set_volume(78U);
+            for (;;) {
+                bool have_frame = false;
+                taskENTER_CRITICAL(&s_spk_lock);
+                if (s_spk_count > 0U) {
+                    memcpy(s_spk_frame_tmp, s_spk_ring[s_spk_tail], RECORDER_AUDIO_FRAME_BYTES);
+                    s_spk_tail = (s_spk_tail + 1U) % SPK_RING_CAPACITY;
+                    --s_spk_count;
+                    have_frame = true;
+                }
+                taskEXIT_CRITICAL(&s_spk_lock);
 
-static esp_err_t buddy_set_ble_enabled(buddy_state_t *state, bool enabled)
-{
-    const buddy_app_ble_transport_ops_t ops = {
-        .context = NULL,
-        .start = buddy_transport_start,
-        .stop = buddy_transport_stop,
-    };
-    buddy_app_ble_transport_result_t result = {
-        .request_status = ESP_OK,
-        .effective_enabled = enabled,
-    };
+                if (!have_frame) {
+                    uint32_t more_bits = 0U;
+                    if (xTaskNotifyWait(0U, AUDIO_NOTIFY_SPK_BIT, &more_bits,
+                                        pdMS_TO_TICKS(SPK_UNDERRUN_WAIT_MS)) == pdTRUE &&
+                        (more_bits & AUDIO_NOTIFY_SPK_BIT) != 0U) {
+                        continue;
+                    }
+                    break;
+                }
 
-    if (buddy_settings_set_ble_enabled(enabled) != ESP_OK) {
-        state->settings.ble_enabled = !enabled;
-        buddy_copy_text(state->message, sizeof(state->message), "BLE setting failed");
-        return ESP_FAIL;
+                {
+                    recorder_audio_frame_header_t hdr;
+                    if (recorder_adpcm_decode_frame(s_spk_frame_tmp, &hdr, s_cheer_pcm)) {
+                        (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
+                    }
+                }
+            }
+            /* Flush 2 silent frames so I2S DMA stops cleanly without a pop. */
+            memset(s_cheer_pcm, 0, sizeof(s_cheer_pcm));
+            (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
+            (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
+            bsp_audio_set_volume(75U);
+            atomic_store_explicit(&s_spk_playing, false, memory_order_release);
+        }
+        if ((bits & AUDIO_NOTIFY_CHEER_BIT) != 0U) {
+            bsp_audio_set_volume(92U);
+            for (size_t i = 0U; i < CHEER_AUDIO_FRAME_COUNT; ++i) {
+                recorder_audio_frame_header_t hdr;
+                if (recorder_adpcm_decode_frame(g_cheer_audio_frames[i], &hdr, s_cheer_pcm)) {
+                    (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
+                }
+            }
+            bsp_audio_set_volume(75U);
+        } else if ((bits & AUDIO_NOTIFY_WEEKLY_BIT) != 0U) {
+            for (int i = 0; i < 3; ++i) {
+                (void)bsp_audio_write(s_muyu_tone, sizeof(s_muyu_tone));
+                vTaskDelay(pdMS_TO_TICKS(110));
+            }
+        } else if ((bits & AUDIO_NOTIFY_MUYU_BIT) != 0U) {
+            (void)bsp_audio_write(s_muyu_tone, sizeof(s_muyu_tone));
+        }
     }
-    if (enabled) {
-        result.request_status = buddy_ble_ensure_initialized();
-        if (result.request_status == ESP_OK) {
-            result = buddy_app_set_ble_transport(&ops, true);
+}
+
+static uint8_t recorder_battery_mv_to_pct(int mv)
+{
+    if (mv <= 3300) {
+        return 0U;
+    }
+    if (mv >= 4180) {
+        return 100U;
+    }
+    return (uint8_t)(((mv - 3300) * 100) / (4180 - 3300));
+}
+
+static void recorder_sample_battery(recorder_state_t *state)
+{
+    static bool s_logged_once = false;
+    int soc;
+    int mv;
+
+    if (!atomic_load_explicit(&s_battery_ready, memory_order_acquire)) {
+        recorder_state_update_battery(state, false, 0U, 0U);
+        return;
+    }
+    soc = bsp_battery_soc();
+    mv = bsp_battery_mv();
+    if (!s_logged_once) {
+        ESP_LOGI(TAG, "CW2017 sample: soc=%d%% mv=%dmV", soc, mv);
+        s_logged_once = true;
+    }
+    if (mv < 0 || mv > UINT16_MAX) {
+        mv = 0;
+    }
+    if (soc < 0 || soc > 100) {
+        if (mv >= 2500) {
+            soc = (int)recorder_battery_mv_to_pct(mv);
         } else {
-            result.effective_enabled = false;
-        }
-    } else if (atomic_load(&s_ble_initialized)) {
-        result = buddy_app_set_ble_transport(&ops, false);
-    }
-    if (result.request_status != ESP_OK) {
-        if (buddy_settings_set_ble_enabled(result.effective_enabled) != ESP_OK ||
-            buddy_settings_flush(true) != ESP_OK) {
-            buddy_copy_text(state->message, sizeof(state->message),
-                            "BLE rollback failed");
-        } else {
-            buddy_copy_text(state->message, sizeof(state->message),
-                            result.recovery_attempted && result.effective_enabled
-                                ? "BLE stop failed; restored"
-                                : "BLE update failed");
-        }
-        state->settings.ble_enabled = result.effective_enabled;
-        return result.request_status;
-    }
-    state->settings.ble_enabled = enabled;
-    (void)buddy_settings_flush(true);
-    return ESP_OK;
-}
-
-static esp_err_t buddy_factory_reset(buddy_state_t *state)
-{
-    buddy_settings_snapshot_t defaults = {0};
-
-    if (buddy_settings_factory_reset() != ESP_OK) {
-        buddy_copy_text(state->message, sizeof(state->message), "Factory reset failed");
-        return ESP_FAIL;
-    }
-    defaults.ble_enabled = true;
-    buddy_default_name(defaults.name);
-    if (buddy_settings_set_name(defaults.name) != ESP_OK ||
-        buddy_settings_flush(true) != ESP_OK) {
-        buddy_copy_text(state->message, sizeof(state->message),
-                        "Factory defaults save failed");
-        return ESP_FAIL;
-    }
-    buddy_state_init(state, &defaults);
-    buddy_sample_battery(state);
-    buddy_copy_text(state->message, sizeof(state->message), "Factory reset complete");
-    if (!atomic_load(&s_ble_initialized)) {
-        buddy_set_ble_enabled(state, true);
-    } else if (buddy_ble_start() != ESP_OK) {
-        buddy_copy_text(state->message, sizeof(state->message), "BLE restart failed");
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
-static bool buddy_orchestrator_generation_secure(void *context, uint32_t generation)
-{
-    (void)context;
-    return buddy_ble_is_generation_secure(generation);
-}
-
-static esp_err_t buddy_orchestrator_send(void *context, const char *data, size_t length,
-                                         uint32_t generation)
-{
-    (void)context;
-    return buddy_ble_send_for_generation(data, length, generation);
-}
-
-static esp_err_t buddy_orchestrator_commit_name(void *context, const char *name)
-{
-    (void)context;
-    return buddy_settings_set_name_committed(name);
-}
-
-static esp_err_t buddy_orchestrator_commit_owner(void *context, const char *owner)
-{
-    (void)context;
-    return buddy_settings_set_owner_committed(owner);
-}
-
-static esp_err_t buddy_orchestrator_status(void *context, const buddy_state_t *state,
-                                           buddy_status_report_t *report)
-{
-    buddy_settings_snapshot_t settings;
-    buddy_app_status_runtime_t runtime = {
-        .encrypted = atomic_load(&s_ble_initialized) && buddy_ble_is_encrypted(),
-        .battery_available = state->battery_available,
-        .battery_percent = state->battery_percent,
-        .battery_mv = state->battery_mv,
-        .uptime_ms = buddy_now_ms(),
-        .free_heap = esp_get_free_heap_size(),
-        .queue_overflow_count = buddy_queue_overflow_total(),
-    };
-
-    (void)context;
-    if (buddy_settings_load(&settings) != ESP_OK ||
-        !buddy_app_build_status(report, &settings, &runtime)) {
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
-static void buddy_orchestrator_record_permission(void *context,
-                                                 buddy_permission_decision_t decision)
-{
-    (void)context;
-    buddy_settings_record_permission(decision);
-}
-
-static esp_err_t buddy_orchestrator_unpair(void *context)
-{
-    buddy_state_t *state = context;
-
-    if (buddy_ble_ensure_initialized() != ESP_OK || buddy_ble_delete_bonds() != ESP_OK) {
-        buddy_copy_text(state->message, sizeof(state->message), "Unpair failed");
-        return ESP_FAIL;
-    }
-    buddy_reset_transient_state(state, "Unpairing");
-    return ESP_OK;
-}
-
-static esp_err_t buddy_orchestrator_factory_reset(void *context)
-{
-    return buddy_factory_reset(context);
-}
-
-static esp_err_t buddy_orchestrator_set_ble(void *context, bool enabled)
-{
-    return buddy_set_ble_enabled(context, enabled);
-}
-
-static esp_err_t buddy_orchestrator_persist_level(void *context, uint64_t level)
-{
-    (void)context;
-    return buddy_settings_set_highest_celebrated_level(level);
-}
-
-static buddy_orchestrator_ops_t buddy_orchestrator_ops(buddy_state_t *state)
-{
-    const buddy_orchestrator_ops_t ops = {
-        .context = state,
-        .generation_secure = buddy_orchestrator_generation_secure,
-        .send = buddy_orchestrator_send,
-        .commit_name = buddy_orchestrator_commit_name,
-        .commit_owner = buddy_orchestrator_commit_owner,
-        .status_report = buddy_orchestrator_status,
-        .record_permission = buddy_orchestrator_record_permission,
-        .unpair = buddy_orchestrator_unpair,
-        .factory_reset = buddy_orchestrator_factory_reset,
-        .set_ble_enabled = buddy_orchestrator_set_ble,
-        .persist_level = buddy_orchestrator_persist_level,
-    };
-    return ops;
-}
-
-static bool buddy_execute_action(buddy_state_t *state, const buddy_action_t *action,
-                                 buddy_event_t *result_event)
-{
-    buddy_orchestrator_ops_t ops = buddy_orchestrator_ops(state);
-
-    if (action->type == BUDDY_ACTION_DISPLAY_BACKLIGHT) {
-        bsp_display_backlight(action->brightness_percent);
-        memset(result_event, 0, sizeof(*result_event));
-        return false;
-    }
-    if (action->type == BUDDY_ACTION_SCREEN_OFF) {
-        bsp_display_backlight(0);
-        memset(result_event, 0, sizeof(*result_event));
-        return false;
-    }
-
-    (void)buddy_orchestrator_execute_action(state, &ops, action, result_event);
-    if (result_event->type == BUDDY_EVENT_PERMISSION_SEND_RESULT &&
-        !result_event->permission_result.success) {
-        ESP_LOGW(TAG, "permission response failed");
-    }
-    return result_event->type == BUDDY_EVENT_PERMISSION_SEND_RESULT;
-}
-
-static bool buddy_rendered_view_same(const buddy_rendered_view_t *left,
-                                     const buddy_rendered_view_t *right)
-{
-    return left->page == right->page && left->confirmation == right->confirmation &&
-           left->settings_selection == right->settings_selection &&
-           left->menu_selection == right->menu_selection &&
-           left->reset_selection == right->reset_selection &&
-           left->menu_open == right->menu_open &&
-           left->reset_open == right->reset_open &&
-           left->approval_visible == right->approval_visible &&
-           left->passkey_visible == right->passkey_visible &&
-           left->ble_enabled == right->ble_enabled &&
-           left->sensitive_connection_generation ==
-               right->sensitive_connection_generation &&
-           strcmp(left->prompt_id, right->prompt_id) == 0 &&
-           strcmp(left->prompt_tool, right->prompt_tool) == 0 &&
-           strcmp(left->prompt_hint, right->prompt_hint) == 0;
-}
-
-static void buddy_publish_rendered_view(const buddy_ui_snapshot_t *snapshot)
-{
-    buddy_rendered_view_t next = {
-        .page = snapshot->page,
-        .confirmation = snapshot->confirmation,
-        .settings_selection = snapshot->settings_selection,
-        .menu_selection = snapshot->menu_selection,
-        .reset_selection = snapshot->reset_selection,
-        .menu_open = snapshot->menu_open,
-        .reset_open = snapshot->reset_open,
-        .approval_visible = !snapshot->confirmation_pending && !snapshot->passkey_visible &&
-                            !snapshot->approval_locked && snapshot->prompt_id[0] != '\0',
-        .passkey_visible = snapshot->passkey_visible,
-        .ble_enabled = snapshot->ble_enabled,
-        .sensitive_connection_generation = snapshot->confirmation_pending
-                                               ? snapshot->confirmation_connection_generation
-                                               : snapshot->prompt_connection_generation,
-    };
-
-    if (next.approval_visible) {
-        buddy_copy_text(next.prompt_id, sizeof(next.prompt_id), snapshot->prompt_id);
-        buddy_copy_text(next.prompt_tool, sizeof(next.prompt_tool), snapshot->prompt_tool);
-        buddy_copy_text(next.prompt_hint, sizeof(next.prompt_hint), snapshot->prompt_hint);
-    }
-    taskENTER_CRITICAL(&s_view_lock);
-    if (!buddy_rendered_view_same(&next, &s_rendered_view)) {
-        next.generation = s_rendered_view.generation + 1U;
-        if (next.generation == 0U) {
-            next.generation = 1U;
-        }
-    } else {
-        next.generation = s_rendered_view.generation != 0U ? s_rendered_view.generation : 1U;
-    }
-    s_rendered_view = next;
-    taskEXIT_CRITICAL(&s_view_lock);
-}
-
-static void buddy_render(buddy_state_t *state, const buddy_action_t *action, uint64_t now_ms)
-{
-    static buddy_ui_snapshot_t snapshot;
-
-    buddy_state_snapshot(state, &snapshot);
-    if (!bsp_lvgl_lock(1000)) {
-        return;
-    }
-    buddy_ui_render(&snapshot);
-    if (action->type == BUDDY_ACTION_UI_SCROLL) {
-        buddy_ui_scroll(action->scroll_delta);
-    }
-    buddy_ui_tick(now_ms);
-    bsp_lvgl_unlock();
-    buddy_publish_rendered_view(&snapshot);
-}
-
-static bool buddy_handle_rx(buddy_state_t *state, buddy_rx_slot_t *slot,
-                            buddy_event_t *event, uint64_t now_ms,
-                            buddy_action_t *action)
-{
-    buddy_orchestrator_ops_t ops = buddy_orchestrator_ops(state);
-
-    (void)event;
-    return buddy_orchestrator_process_rx(state, &ops, slot->data, slot->length,
-                                         slot->connection_generation, now_ms, action);
-}
-
-static QueueHandle_t buddy_next_ready_queue(void)
-{
-    static QueueHandle_t *const ordered[] = {
-        &s_link_queue,
-        &s_passkey_queue,
-        &s_security_queue,
-        &s_bond_queue,
-        &s_rx_priority_queue,
-        &s_button_queue,
-        &s_rx_normal_queue,
-    };
-    size_t index;
-
-    for (index = 0; index < sizeof(ordered) / sizeof(ordered[0]); ++index) {
-        if (*ordered[index] != NULL && uxQueueMessagesWaiting(*ordered[index]) != 0U) {
-            return *ordered[index];
+            recorder_state_update_battery(state, false, 0U, 0U);
+            return;
         }
     }
-    return NULL;
+    recorder_state_update_battery(state, true, (uint8_t)soc, (uint16_t)mv);
 }
 
-static QueueHandle_t buddy_wait_for_queue(void)
+static void recorder_app_task(void *context)
 {
-    QueueHandle_t ready = buddy_next_ready_queue();
-
-    if (ready == NULL) {
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(BUDDY_APP_TICK_MS));
-        ready = buddy_next_ready_queue();
-    }
-    return ready;
-}
-
-static void buddy_app_task(void *context)
-{
-    static buddy_state_t state;
-    static buddy_action_t action;
-    static buddy_event_t event;
-    uint64_t last_battery_ms = 0;
-    uint64_t last_settings_ms = 0;
+    static recorder_state_t state;
+    static recorder_ui_snapshot_t snapshot;
+    recorder_event_t event;
+    recorder_action_t action;
+    recorder_rx_item_t rx_item;
+    uint64_t last_battery_ms = 0ULL;
+    uint64_t last_status_ms = 0ULL;
+    bool last_screen_on = true;
 
     (void)context;
-    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    buddy_state_init(&state, &s_initial_settings);
-    buddy_sample_battery(&state);
+    recorder_state_init(&state);
+    muyu_nvs_load(&state);
+    recorder_sample_battery(&state);
 
     for (;;) {
-        QueueHandle_t ready = buddy_wait_for_queue();
-        uint64_t now_ms = buddy_now_ms();
-        bool reduced = false;
+        uint64_t now_ms;
+        bool handled = false;
+        uint8_t fill_pct = 0U;
+        uint32_t dropped = 0U;
+        uint8_t level;
+        uint16_t seq;
+        uint32_t total_frames;
+        bool audio_sub;
 
-        memset(&action, 0, sizeof(action));
+        if (xQueueReceive(s_event_queue, &event, pdMS_TO_TICKS(RECORDER_APP_TICK_MS)) == pdTRUE) {
+            now_ms = recorder_now_ms();
+            recorder_state_reduce(&state, &event, now_ms, &action);
+            recorder_execute_action(&state, &action);
+            handled = true;
+        }
 
-        if (ready == s_link_queue || ready == s_passkey_queue ||
-            ready == s_security_queue || ready == s_bond_queue ||
-            ready == s_button_queue) {
-            buddy_control_event_t control;
-
-            if (xQueueReceive(ready, &control, 0) == pdTRUE &&
-                buddy_control_to_event(&control, &state, &event)) {
-                buddy_state_reduce(&state, &event, now_ms, &action);
-                reduced = true;
+        while (xQueueReceive(s_rx_queue, &rx_item, 0) == pdTRUE) {
+            recorder_rx_message_t parsed;
+            if (recorder_protocol_parse_line(rx_item.data, rx_item.length, &parsed)) {
+                memset(&event, 0, sizeof(event));
+                event.connection_generation = rx_item.connection_generation;
+                event.rx = parsed;
+                event.type = parsed.type == RECORDER_RX_REC_ACK
+                                 ? RECORDER_EVENT_RX_ACK
+                                 : (parsed.type == RECORDER_RX_CHEER
+                                        ? RECORDER_EVENT_RX_CHEER
+                                        : (parsed.type == RECORDER_RX_MUYU_WEEKLY
+                                               ? RECORDER_EVENT_RX_MUYU_WEEKLY
+                                               : (parsed.type == RECORDER_RX_NOTE_ACK
+                                                      ? RECORDER_EVENT_RX_NOTE_ACK
+                                                      : RECORDER_EVENT_RX_TIME_SYNC)));
+                now_ms = recorder_now_ms();
+                recorder_state_reduce(&state, &event, now_ms, &action);
+                recorder_execute_action(&state, &action);
+                handled = true;
             }
-        } else if (ready == s_rx_priority_queue || ready == s_rx_normal_queue) {
-            buddy_rx_slot_t *slot = NULL;
-
-            if (xQueueReceive(ready, &slot, 0) == pdTRUE && slot != NULL) {
-                reduced = buddy_handle_rx(&state, slot, &event, now_ms, &action);
-                buddy_rx_slot_release(slot);
-            }
-        }
-        if (!reduced) {
-            const buddy_event_t tick = {.type = BUDDY_EVENT_TICK};
-
-            buddy_state_reduce(&state, &tick, now_ms, &action);
         }
 
-        if (buddy_execute_action(&state, &action, &event)) {
-            buddy_state_reduce(&state, &event, now_ms, &action);
+        now_ms = recorder_now_ms();
+        if (!handled) {
+            memset(&event, 0, sizeof(event));
+            event.type = RECORDER_EVENT_TICK;
+            recorder_state_reduce(&state, &event, now_ms, &action);
         }
-        if (now_ms - last_battery_ms >= BUDDY_BATTERY_SAMPLE_MS) {
-            buddy_sample_battery(&state);
+
+        recorder_ring_locked_stats(&fill_pct, &dropped, NULL);
+        level = (uint8_t)atomic_load_explicit(&s_capture_audio_level, memory_order_relaxed);
+        seq = (uint16_t)atomic_load_explicit(&s_capture_seq, memory_order_relaxed);
+        total_frames = atomic_load_explicit(&s_capture_total_frames, memory_order_relaxed);
+        audio_sub = state.ble_secure &&
+                    buddy_ble_is_audio_subscribed(state.connection_generation);
+        recorder_state_update_telemetry(&state, level, fill_pct, seq, total_frames, dropped,
+                                        audio_sub);
+
+        if (now_ms - last_battery_ms >= RECORDER_BATTERY_SAMPLE_MS) {
+            recorder_sample_battery(&state);
             last_battery_ms = now_ms;
         }
-        if (now_ms - last_settings_ms >= BUDDY_SETTINGS_SERVICE_MS) {
-            if (buddy_settings_flush(false) != ESP_OK) {
-                ESP_LOGW(TAG, "settings flush failed");
+
+        if (state.ble_secure && now_ms - last_status_ms >= RECORDER_STATUS_REPORT_MS) {
+            char json[RECORDER_JSON_LINE_MAX];
+            size_t len = 0U;
+            const recorder_status_msg_t status_msg = {
+                .battery = state.battery_available ? state.battery_percent : 0U,
+                .battery_mv = state.battery_available ? state.battery_mv : 0U,
+                .buf_pct = state.buf_pct,
+                .state = recorder_mode_to_string(state.mode),
+                .session_id = state.session_id,
+                .elapsed_ms = state.elapsed_ms,
+                .dropped = state.dropped_frames,
+            };
+            if (recorder_protocol_format_status(json, sizeof(json), &len, &status_msg)) {
+                recorder_send_control_json(json, len, state.connection_generation);
             }
-            last_settings_ms = now_ms;
+            last_status_ms = now_ms;
         }
-        state.ble_connected = atomic_load(&s_ble_initialized) && buddy_ble_is_connected();
-        state.ble_encrypted = atomic_load(&s_ble_initialized) && buddy_ble_is_encrypted();
-        buddy_render(&state, &action, now_ms);
+
+        recorder_state_snapshot(&state, &snapshot);
+        {
+            bool want_screen_on =
+                snapshot.screen_awake || atomic_load_explicit(&s_spk_playing, memory_order_acquire);
+            if (want_screen_on != last_screen_on) {
+                bsp_display_backlight(want_screen_on ? 100 : 0);
+                last_screen_on = want_screen_on;
+            }
+            if (want_screen_on && bsp_lvgl_lock(200)) {
+                recorder_ui_render(&snapshot);
+                bsp_lvgl_unlock();
+            }
+        }
     }
 }
 
-static esp_err_t buddy_nvs_init(void)
+static esp_err_t recorder_nvs_init(void)
 {
     esp_err_t err = nvs_flash_init();
 
@@ -1002,70 +846,81 @@ static esp_err_t buddy_nvs_init(void)
 
 void app_main(void)
 {
+    const buddy_ble_config_t ble_config = {
+        .event_cb = on_ble_event,
+        .event_context = NULL,
+    };
     esp_err_t err;
 
-    ESP_LOGI(TAG, "Claude Desktop Buddy starting");
-    if (buddy_nvs_init() != ESP_OK) {
+    ESP_LOGI(TAG, "AI Passport BLE Voice Recorder starting");
+    if (recorder_nvs_init() != ESP_OK) {
         ESP_LOGE(TAG, "NVS initialization failed");
         return;
     }
+
     err = bsp_i2c_init();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "I2C initialization failed: %s", esp_err_to_name(err));
     }
+
     if (bsp_display_init() != ESP_OK || bsp_lvgl_init() == NULL) {
-        ESP_LOGE(TAG,
-                 "Display/LVGL initialization failed (MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
-                 BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
+        ESP_LOGE(TAG, "Display/LVGL initialization failed");
         return;
     }
     bsp_display_backlight(100);
-    s_initial_battery_available = bsp_battery_init() == ESP_OK;
 
-    if (buddy_settings_init() != ESP_OK || buddy_settings_load(&s_initial_settings) != ESP_OK) {
-        ESP_LOGE(TAG, "settings initialization failed");
-        return;
-    }
-    if (s_initial_settings.name[0] == '\0') {
-        buddy_default_name(s_initial_settings.name);
-        if (buddy_settings_set_name(s_initial_settings.name) != ESP_OK ||
-            buddy_settings_flush(true) != ESP_OK) {
-            ESP_LOGE(TAG, "default name persistence failed");
-            return;
-        }
+    if (bsp_lvgl_lock(1000)) {
+        recorder_ui_init();
+        bsp_lvgl_unlock();
     }
 
-    s_link_queue = xQueueCreate(BUDDY_CRITICAL_QUEUE_DEPTH, sizeof(buddy_control_event_t));
-    s_passkey_queue = xQueueCreate(BUDDY_CRITICAL_QUEUE_DEPTH,
-                                   sizeof(buddy_control_event_t));
-    s_security_queue = xQueueCreate(BUDDY_CRITICAL_QUEUE_DEPTH,
-                                    sizeof(buddy_control_event_t));
-    s_bond_queue = xQueueCreate(BUDDY_CRITICAL_QUEUE_DEPTH, sizeof(buddy_control_event_t));
-    s_button_queue = xQueueCreate(BUDDY_BUTTON_QUEUE_DEPTH, sizeof(buddy_control_event_t));
-    s_rx_normal_queue = xQueueCreate(BUDDY_RX_NORMAL_QUEUE_DEPTH,
-                                     sizeof(buddy_rx_slot_t *));
-    s_rx_priority_queue = xQueueCreate(BUDDY_RX_PRIORITY_QUEUE_DEPTH,
-                                       sizeof(buddy_rx_slot_t *));
-    if (s_link_queue == NULL || s_passkey_queue == NULL || s_security_queue == NULL ||
-        s_bond_queue == NULL || s_button_queue == NULL || s_rx_normal_queue == NULL ||
-        s_rx_priority_queue == NULL ||
-        xTaskCreate(buddy_app_task, "buddy_app", BUDDY_APP_STACK_SIZE, NULL,
-                    BUDDY_APP_PRIORITY, &s_app_task_handle) != pdPASS) {
-        ESP_LOGE(TAG, "application queue/task initialization failed");
+    atomic_store_explicit(&s_battery_ready, bsp_battery_init() == ESP_OK, memory_order_release);
+
+    err = bsp_audio_init();
+    if (err == ESP_OK) {
+        err = bsp_audio_set_format(RECORDER_AUDIO_SAMPLE_RATE, 16, RECORDER_AUDIO_CHANNELS);
+    }
+    if (err == ESP_OK) {
+        bsp_audio_set_volume(75U);
+        muyu_tone_generate();
+        atomic_store_explicit(&s_audio_ready, true, memory_order_release);
+        ESP_LOGI(TAG, "ES8311 audio ready at 16kHz/16-bit/mono");
+    } else {
+        atomic_store_explicit(&s_audio_ready, false, memory_order_release);
+        ESP_LOGE(TAG, "Audio initialization failed: %s", esp_err_to_name(err));
+    }
+
+    recorder_ring_init(&s_audio_ring);
+    recorder_adpcm_init(&s_adpcm_state);
+
+    s_event_queue = xQueueCreate(RECORDER_CTRL_QUEUE_DEPTH, sizeof(recorder_event_t));
+    s_rx_queue = xQueueCreate(RECORDER_RX_QUEUE_DEPTH, sizeof(recorder_rx_item_t));
+    if (s_event_queue == NULL || s_rx_queue == NULL ||
+        xTaskCreate(recorder_capture_task, "rec_cap", RECORDER_CAPTURE_STACK_SIZE, NULL,
+                    RECORDER_CAPTURE_PRIORITY, &s_capture_task_handle) != pdPASS ||
+        xTaskCreate(recorder_tx_task, "rec_tx", RECORDER_TX_STACK_SIZE, NULL,
+                    RECORDER_TX_PRIORITY, &s_tx_task_handle) != pdPASS ||
+        xTaskCreate(recorder_app_task, "rec_app", RECORDER_APP_STACK_SIZE, NULL,
+                    RECORDER_APP_PRIORITY, &s_app_task_handle) != pdPASS) {
+        ESP_LOGE(TAG, "Task/queue creation failed");
         return;
     }
+
+    if (xTaskCreate(muyu_audio_task, "muyu_audio", 2560U, NULL, RECORDER_APP_PRIORITY,
+                    &s_muyu_audio_task_handle) != pdPASS) {
+        ESP_LOGW(TAG, "Muyu audio task creation failed");
+        s_muyu_audio_task_handle = NULL;
+    }
+
     if (bsp_button_init(on_key, NULL) != ESP_OK) {
-        ESP_LOGW(TAG, "button initialization failed; approvals remain fail-closed");
+        ESP_LOGW(TAG, "Button initialization failed");
     }
-    if (s_initial_settings.ble_enabled) {
-        err = buddy_ble_ensure_initialized();
-        if (err == ESP_OK) {
-            err = buddy_ble_start();
-        }
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "BLE initialization failed: %s", esp_err_to_name(err));
-        }
+
+    err = buddy_ble_init(&ble_config);
+    if (err == ESP_OK) {
+        err = buddy_ble_start();
     }
-    atomic_store_explicit(&s_app_ready, true, memory_order_release);
-    xTaskNotifyGive(s_app_task_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "BLE initialization failed: %s", esp_err_to_name(err));
+    }
 }

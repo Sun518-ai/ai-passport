@@ -1,0 +1,21 @@
+# Copy this file to `android-companion/local.properties` (gitignored) and fill in your values.
+# sdk.dir=/path/to/android-sdk
+
+# Feishu Open Platform self-built app credentials
+feishu.appId=<YOUR_FEISHU_APP_ID>
+feishu.appSecret=<YOUR_FEISHU_APP_SECRET>
+feishu.groupWebhook=<YOUR_FEISHU_GROUP_WEBHOOK_URL>
+
+# Personal Feishu IDs for the Mac Codex bridge & P2P audio/text reply channel
+feishu.paipaiP2pChatId=<YOUR_P2P_CHAT_ID>
+feishu.flashGroupChatId=<YOUR_GROUP_CHAT_ID>
+feishu.allowUserOpenId=<YOUR_USER_OPEN_ID>
+feishu.paipaiUserOpenId=<YOUR_APP_USER_OPEN_ID>
+
+# Optional personal badge NFC profile URL & Wi-Fi cheer trigger SSID
+badge.nfcUrl=https://example.com/profile
+wifi.cheerSsid=YourOfficeWifi
+
+# Optional one-click meeting room booking workflow defaults (UP double-click)
+workflow.building=YourOfficeBuilding
+workflow.floor=F1
