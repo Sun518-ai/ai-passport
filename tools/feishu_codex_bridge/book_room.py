@@ -18,6 +18,7 @@ import subprocess
 import sys
 from typing import Optional
 
+DEFAULT_CITY = ""
 DEFAULT_BUILDING = ""
 DEFAULT_FLOOR = ""
 DEFAULT_DURATION_MIN = 30
@@ -115,6 +116,7 @@ def find_available_rooms(
     floor: str,
     start_iso: str,
     end_iso: str,
+    city: str = "",
 ) -> tuple[list[RoomCandidate], Optional[str]]:
     cmd = [
         "lark-cli",
@@ -129,6 +131,8 @@ def find_available_rooms(
         "--as",
         "user",
     ]
+    if city:
+        cmd.extend(["--city", city])
     proc = subprocess.run(cmd, env=_lark_env(), capture_output=True, text=True, timeout=30, check=False)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[-200:]
@@ -205,9 +209,11 @@ def run_book_room_workflow(
     dry_run: bool = False,
     now: Optional[datetime] = None,
     repo_root: str = "",
+    city: str = DEFAULT_CITY,
 ) -> BookRoomResult:
     """Executes the full deterministic workflow: find free room -> book immediately."""
     props = _load_local_properties(repo_root or os.getcwd())
+    eff_city = city or os.environ.get("AI_PASSPORT_CITY", "").strip() or props.get("workflow.city", "")
     eff_building = building or os.environ.get("AI_PASSPORT_BUILDING", "").strip() or props.get("workflow.building", "")
     eff_floor = floor or os.environ.get("AI_PASSPORT_FLOOR", "").strip() or props.get("workflow.floor", "")
     if not eff_building or not eff_floor:
@@ -217,7 +223,13 @@ def run_book_room_workflow(
             device_summary="Missing room config",
         )
     start_iso, end_iso, hhmm = compute_now_slot(now=now, duration_min=duration_min)
-    rooms, find_err = find_available_rooms(building=eff_building, floor=eff_floor, start_iso=start_iso, end_iso=end_iso)
+    rooms, find_err = find_available_rooms(
+        building=eff_building,
+        floor=eff_floor,
+        start_iso=start_iso,
+        end_iso=end_iso,
+        city=eff_city,
+    )
     if find_err:
         return BookRoomResult(
             ok=False,

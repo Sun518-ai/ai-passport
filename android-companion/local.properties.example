@@ -17,5 +17,6 @@ badge.nfcUrl=https://example.com/profile
 wifi.cheerSsid=YourOfficeWifi
 
 # Optional one-click meeting room booking workflow defaults (UP double-click)
+workflow.city=YourCity
 workflow.building=YourOfficeBuilding
 workflow.floor=F1
