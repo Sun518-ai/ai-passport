@@ -36,6 +36,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -728,18 +729,38 @@ class RecorderBleService : Service() {
         speakerStreamJob?.cancel()
         speakerStreamJob = serviceScope.launch(ioDispatcher) {
             Log.i(TAG, "Streaming $totalFrames IMA-ADPCM frames (${adpcmBytes.size} B) to device speaker")
+            val prefillFrames = 10
+            var steadyStartMs = 0L
             for (i in 0 until totalFrames) {
                 if (!isActive) break
                 val start = i * ImaAdpcmDecoder.FRAME_BYTES
                 val frame = adpcmBytes.copyOfRange(start, start + ImaAdpcmDecoder.FRAME_BYTES)
                 val ok = writeAudioRxFrame(gatt, rx, frame)
                 if (!ok) {
-                    delay(12L)
+                    delay(8L)
                     writeAudioRxFrame(gatt, rx, frame)
                 }
-                // Prefill 8 frames quickly into ESP32-C3's 32-frame jitter buffer, then pace at
-                // 20ms (< 25ms frame playback) so the speaker never underruns on BLE jitter.
-                delay(if (i < 8) 10L else 20L)
+                // Prefill 10 frames quickly into ESP32-C3's 32-frame jitter buffer (~10-frame cushion),
+                // then pace at exact 25.0 ms/frame against a monotonic wall clock so the ring buffer
+                // neither overflows on long replies (>2.4s) nor underruns on BLE jitter.
+                if (i < prefillFrames) {
+                    delay(12L)
+                    if (i == prefillFrames - 1) {
+                        steadyStartMs = SystemClock.elapsedRealtime()
+                    }
+                } else {
+                    val frameIndexAfterPrefill = (i - prefillFrames + 1).toLong()
+                    var targetMs = steadyStartMs + frameIndexAfterPrefill * 25L
+                    var waitMs = targetMs - SystemClock.elapsedRealtime()
+                    if (waitMs < -150L) {
+                        // Re-anchor after an OS stall so we do not burst-overflow the device ring.
+                        steadyStartMs = SystemClock.elapsedRealtime() - frameIndexAfterPrefill * 25L
+                        waitMs = 0L
+                    }
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                }
             }
             Log.i(TAG, "Finished streaming $totalFrames audio frames to device speaker")
         }

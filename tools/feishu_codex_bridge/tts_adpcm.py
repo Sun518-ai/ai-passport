@@ -59,19 +59,21 @@ def clean_text_for_tts(reply_text: str, max_chars: int = 240) -> str:
 def encode_pcm16_to_adpcm_frames(
     pcm_bytes: bytes,
     session_id: int = 1,
-    gain: float = 0.65,
+    target_peak: float = 0.76,
 ) -> bytes:
     """Encodes 16-bit little-endian mono PCM into concatenated 208-byte IMA-ADPCM frames.
 
-    Applies gentle gain attenuation (default 0.65 / ~-3.7 dB) so normalized neural TTS
-    does not clip the ESP32-C3's compact onboard speaker amplifier.
+    Peak-normalizes speech to `target_peak` (default 0.76, matching the onboard cheer_audio
+    reference level) so 4-bit IMA-ADPCM keeps maximum SNR without clipping the speaker PA.
     """
     sample_count = len(pcm_bytes) // 2
     if sample_count == 0:
         return b""
     raw_samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
-    if gain != 1.0:
-        samples = [max(-32768, min(32767, int(s * gain))) for s in raw_samples]
+    peak = max((abs(s) for s in raw_samples), default=0)
+    if peak > 0 and target_peak > 0.0:
+        gain = min(3.0, (target_peak * 32767.0) / float(peak))
+        samples = [max(-32768, min(32767, int(round(s * gain)))) for s in raw_samples]
     else:
         samples = list(raw_samples)
     rem = sample_count % FRAME_SAMPLES

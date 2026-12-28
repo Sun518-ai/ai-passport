@@ -906,7 +906,7 @@ void app_main(void)
         return;
     }
 
-    if (xTaskCreate(muyu_audio_task, "muyu_audio", 2560U, NULL, RECORDER_APP_PRIORITY,
+    if (xTaskCreate(muyu_audio_task, "muyu_audio", 2560U, NULL, RECORDER_CAPTURE_PRIORITY,
                     &s_muyu_audio_task_handle) != pdPASS) {
         ESP_LOGW(TAG, "Muyu audio task creation failed");
         s_muyu_audio_task_handle = NULL;
