@@ -233,12 +233,52 @@ bool recorder_protocol_format_muyu_tap(char *out, size_t out_size, size_t *out_l
     return recorder_finish_format(written, out, out_size, out_len);
 }
 
+static bool recorder_workflow_name_valid(const char *name)
+{
+    size_t len = 0U;
+
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    while (name[len] != '\0') {
+        unsigned char c = (unsigned char)name[len];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return false;
+        }
+        ++len;
+        if (len >= RECORDER_KEYMAP_PARAM_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool recorder_parse_slot_name(const char *name, recorder_keymap_slot_t *out_slot)
+{
+    static const char *const k_slot_names[RECORDER_KEYMAP_SLOT_COUNT] = {
+        "up_click",   "up_double",   "up_long",
+        "down_click", "down_double", "down_long",
+        "ok_click",   "ok_double",   "ok_long",
+    };
+
+    if (name == NULL || out_slot == NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < RECORDER_KEYMAP_SLOT_COUNT; ++i) {
+        if (strcmp(name, k_slot_names[i]) == 0) {
+            *out_slot = (recorder_keymap_slot_t)i;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool recorder_protocol_format_workflow(char *out, size_t out_size, size_t *out_len,
                                        const char *name)
 {
     int written;
 
-    if (out == NULL || out_size == 0U || !recorder_state_string_valid(name)) {
+    if (out == NULL || out_size == 0U || !recorder_workflow_name_valid(name)) {
         return false;
     }
     written = snprintf(out, out_size, "{\"cmd\":\"workflow/trigger\",\"name\":\"%s\"}\n", name);
@@ -413,6 +453,76 @@ bool recorder_protocol_parse_line(const char *line, size_t length,
                                          body_item->valuestring);
         }
         ok = true;
+    } else if (strcmp(cmd_item->valuestring, "config/keymap") == 0) {
+        const cJSON *reset_item = cJSON_GetObjectItemCaseSensitive(root, "reset");
+
+        if (reset_item != NULL && cJSON_IsTrue(reset_item)) {
+            out_msg->type = RECORDER_RX_KEYMAP_SET;
+            out_msg->data.keymap_set.reset = true;
+            ok = true;
+        } else {
+            const cJSON *slot_item = cJSON_GetObjectItemCaseSensitive(root, "slot");
+            const cJSON *kind_item = cJSON_GetObjectItemCaseSensitive(root, "kind");
+            const cJSON *param_item = cJSON_GetObjectItemCaseSensitive(root, "param");
+            const cJSON *label_item = cJSON_GetObjectItemCaseSensitive(root, "label");
+            recorder_keymap_slot_t slot = RECORDER_SLOT_UP_CLICK;
+            const char *param_str = "";
+
+            if (!cJSON_IsString(slot_item) || !cJSON_IsString(kind_item) ||
+                slot_item->valuestring == NULL || kind_item->valuestring == NULL ||
+                !recorder_parse_slot_name(slot_item->valuestring, &slot)) {
+                cJSON_Delete(root);
+                return false;
+            }
+            if (param_item != NULL) {
+                if (!cJSON_IsString(param_item) || param_item->valuestring == NULL) {
+                    cJSON_Delete(root);
+                    return false;
+                }
+                param_str = param_item->valuestring;
+            }
+
+            out_msg->type = RECORDER_RX_KEYMAP_SET;
+            out_msg->data.keymap_set.reset = false;
+            out_msg->data.keymap_set.slot = slot;
+            if (strcmp(kind_item->valuestring, "none") == 0) {
+                out_msg->data.keymap_set.binding.kind = RECORDER_BIND_NONE;
+                ok = true;
+            } else if (strcmp(kind_item->valuestring, "local") == 0) {
+                if (strcmp(param_str, "muyu") == 0 ||
+                    strcmp(param_str, "toggle_info") == 0 ||
+                    strcmp(param_str, "home") == 0 ||
+                    strcmp(param_str, "unpair") == 0) {
+                    out_msg->data.keymap_set.binding.kind = RECORDER_BIND_LOCAL;
+                    recorder_copy_sanitized_text(out_msg->data.keymap_set.binding.param,
+                                                 sizeof(out_msg->data.keymap_set.binding.param),
+                                                 param_str);
+                    ok = true;
+                }
+            } else if (strcmp(kind_item->valuestring, "voice") == 0) {
+                if (strcmp(param_str, "meeting") == 0 || strcmp(param_str, "task") == 0) {
+                    out_msg->data.keymap_set.binding.kind = RECORDER_BIND_VOICE;
+                    recorder_copy_sanitized_text(out_msg->data.keymap_set.binding.param,
+                                                 sizeof(out_msg->data.keymap_set.binding.param),
+                                                 param_str);
+                    ok = true;
+                }
+            } else if (strcmp(kind_item->valuestring, "workflow") == 0) {
+                if (recorder_workflow_name_valid(param_str)) {
+                    out_msg->data.keymap_set.binding.kind = RECORDER_BIND_WORKFLOW;
+                    recorder_copy_sanitized_text(out_msg->data.keymap_set.binding.param,
+                                                 sizeof(out_msg->data.keymap_set.binding.param),
+                                                 param_str);
+                    ok = true;
+                }
+            }
+            if (ok && label_item != NULL && cJSON_IsString(label_item) &&
+                label_item->valuestring != NULL) {
+                recorder_copy_sanitized_text(out_msg->data.keymap_set.binding.label,
+                                             sizeof(out_msg->data.keymap_set.binding.label),
+                                             label_item->valuestring);
+            }
+        }
     }
 
     cJSON_Delete(root);

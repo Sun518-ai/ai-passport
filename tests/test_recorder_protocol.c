@@ -105,6 +105,22 @@ static void test_parse_valid_messages(void)
     assert(msg.type == RECORDER_RX_TIME_SYNC);
     assert(msg.data.time_sync.epoch == 1797926800LL);
     assert(msg.data.time_sync.tz_offset == 28800);
+
+    const char *km_wf =
+        "{\"cmd\":\"config/keymap\",\"slot\":\"down_double\",\"kind\":\"workflow\","
+        "\"param\":\"daily_brief\",\"label\":\"DAILY BRIEF\"}";
+    assert(recorder_protocol_parse_line(km_wf, strlen(km_wf), &msg));
+    assert(msg.type == RECORDER_RX_KEYMAP_SET);
+    assert(!msg.data.keymap_set.reset);
+    assert(msg.data.keymap_set.slot == RECORDER_SLOT_DOWN_DOUBLE);
+    assert(msg.data.keymap_set.binding.kind == RECORDER_BIND_WORKFLOW);
+    assert(strcmp(msg.data.keymap_set.binding.param, "daily_brief") == 0);
+    assert(strcmp(msg.data.keymap_set.binding.label, "DAILY BRIEF") == 0);
+
+    const char *km_reset = "{\"cmd\":\"config/keymap\",\"reset\":true}";
+    assert(recorder_protocol_parse_line(km_reset, strlen(km_reset), &msg));
+    assert(msg.type == RECORDER_RX_KEYMAP_SET);
+    assert(msg.data.keymap_set.reset);
 }
 
 static void test_parse_malformed_and_invalid(void)
@@ -122,6 +138,10 @@ static void test_parse_malformed_and_invalid(void)
         "{\"cmd\":\"rec/ack\",\"session_id\":1,\"ok\":\"yes\"}",
         "{\"cmd\":\"time/sync\",\"epoch\":-1}",
         "{\"cmd\":\"time/sync\",\"epoch\":1797926800,\"tz_offset\":99999}",
+        "{\"cmd\":\"config/keymap\",\"slot\":\"bad_slot\",\"kind\":\"none\"}",
+        "{\"cmd\":\"config/keymap\",\"slot\":\"up_double\",\"kind\":\"workflow\",\"param\":\"Bad Name!\"}",
+        "{\"cmd\":\"config/keymap\",\"slot\":\"up_click\",\"kind\":\"local\",\"param\":\"unknown\"}",
+        "{\"cmd\":\"config/keymap\",\"slot\":\"ok_long\",\"kind\":\"voice\",\"param\":\"other\"}",
     };
     size_t i;
 

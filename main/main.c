@@ -389,6 +389,34 @@ static void muyu_nvs_load(recorder_state_t *state)
     recorder_state_restore_muyu(state, day_id, today, unsynced);
 }
 
+static void keymap_nvs_load(recorder_state_t *state)
+{
+    nvs_handle_t handle;
+    recorder_slot_binding_t stored[RECORDER_KEYMAP_SLOT_COUNT];
+    size_t blob_len = sizeof(stored);
+
+    if (state == NULL || nvs_open("keymap", NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+    if (nvs_get_blob(handle, "slots_v1", stored, &blob_len) == ESP_OK &&
+        blob_len == sizeof(stored)) {
+        recorder_state_restore_keymap(state, stored);
+    }
+    nvs_close(handle);
+}
+
+static void keymap_nvs_save(const recorder_state_t *state)
+{
+    nvs_handle_t handle;
+
+    if (state == NULL || nvs_open("keymap", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    (void)nvs_set_blob(handle, "slots_v1", state->keymap, sizeof(state->keymap));
+    (void)nvs_commit(handle);
+    nvs_close(handle);
+}
+
 static void muyu_nvs_save(const recorder_state_t *state)
 {
     nvs_handle_t handle;
@@ -547,12 +575,16 @@ static void recorder_execute_action(recorder_state_t *state, const recorder_acti
         }
         break;
 
-    case RECORDER_ACTION_WORKFLOW_BOOK_ROOM:
+    case RECORDER_ACTION_WORKFLOW_TRIGGER:
         bsp_display_backlight(100);
-        if (state->ble_secure &&
-            recorder_protocol_format_workflow(json, sizeof(json), &len, "book_room")) {
+        if (state->ble_secure && action->workflow_name[0] != '\0' &&
+            recorder_protocol_format_workflow(json, sizeof(json), &len, action->workflow_name)) {
             (void)recorder_send_control_json(json, len, action->connection_generation);
         }
+        break;
+
+    case RECORDER_ACTION_KEYMAP_SAVE:
+        keymap_nvs_save(state);
         break;
 
     case RECORDER_ACTION_CHEER:
@@ -735,6 +767,7 @@ static void recorder_app_task(void *context)
     (void)context;
     recorder_state_init(&state);
     muyu_nvs_load(&state);
+    keymap_nvs_load(&state);
     recorder_sample_battery(&state);
 
     for (;;) {
@@ -768,7 +801,9 @@ static void recorder_app_task(void *context)
                                                ? RECORDER_EVENT_RX_MUYU_WEEKLY
                                                : (parsed.type == RECORDER_RX_NOTE_ACK
                                                       ? RECORDER_EVENT_RX_NOTE_ACK
-                                                      : RECORDER_EVENT_RX_TIME_SYNC)));
+                                                      : (parsed.type == RECORDER_RX_KEYMAP_SET
+                                                             ? RECORDER_EVENT_RX_KEYMAP_SET
+                                                             : RECORDER_EVENT_RX_TIME_SYNC))));
                 now_ms = recorder_now_ms();
                 recorder_state_reduce(&state, &event, now_ms, &action);
                 recorder_execute_action(&state, &action);

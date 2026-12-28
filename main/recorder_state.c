@@ -117,6 +117,162 @@ static void recorder_refresh_screen_awake(recorder_state_t *state, uint64_t now_
     state->screen_awake = force_on || (now_ms < state->screen_until_ms);
 }
 
+static void recorder_set_binding(recorder_slot_binding_t *slot, recorder_bind_kind_t kind,
+                                 const char *param, const char *label)
+{
+    if (slot == NULL) {
+        return;
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->kind = kind;
+    if (param != NULL) {
+        recorder_copy_str(slot->param, sizeof(slot->param), param);
+    }
+    if (label != NULL) {
+        recorder_copy_str(slot->label, sizeof(slot->label), label);
+    }
+}
+
+void recorder_keymap_init_defaults(recorder_slot_binding_t keymap[RECORDER_KEYMAP_SLOT_COUNT])
+{
+    if (keymap == NULL) {
+        return;
+    }
+    recorder_set_binding(&keymap[RECORDER_SLOT_UP_CLICK], RECORDER_BIND_LOCAL, "muyu", "MUYU");
+    recorder_set_binding(&keymap[RECORDER_SLOT_UP_DOUBLE], RECORDER_BIND_WORKFLOW, "book_room",
+                         "BOOKING ROOM");
+    recorder_set_binding(&keymap[RECORDER_SLOT_UP_LONG], RECORDER_BIND_LOCAL, "unpair", "UNPAIR");
+    recorder_set_binding(&keymap[RECORDER_SLOT_DOWN_CLICK], RECORDER_BIND_LOCAL, "toggle_info",
+                         "INFO");
+    recorder_set_binding(&keymap[RECORDER_SLOT_DOWN_DOUBLE], RECORDER_BIND_WORKFLOW,
+                         "today_agenda", "AGENDA");
+    recorder_set_binding(&keymap[RECORDER_SLOT_DOWN_LONG], RECORDER_BIND_VOICE, "task",
+                         "VOICE TASK");
+    recorder_set_binding(&keymap[RECORDER_SLOT_OK_CLICK], RECORDER_BIND_LOCAL, "home", "HOME");
+    recorder_set_binding(&keymap[RECORDER_SLOT_OK_DOUBLE], RECORDER_BIND_WORKFLOW, "my_tasks",
+                         "MY TASKS");
+    recorder_set_binding(&keymap[RECORDER_SLOT_OK_LONG], RECORDER_BIND_VOICE, "meeting",
+                         "MEETING REC");
+}
+
+void recorder_state_restore_keymap(
+    recorder_state_t *state, const recorder_slot_binding_t keymap[RECORDER_KEYMAP_SLOT_COUNT])
+{
+    if (state == NULL || keymap == NULL) {
+        return;
+    }
+    for (size_t i = 0U; i < RECORDER_KEYMAP_SLOT_COUNT; ++i) {
+        if (keymap[i].kind <= RECORDER_BIND_WORKFLOW) {
+            state->keymap[i] = keymap[i];
+            state->keymap[i].param[RECORDER_KEYMAP_PARAM_MAX - 1U] = '\0';
+            state->keymap[i].label[RECORDER_KEYMAP_LABEL_MAX - 1U] = '\0';
+        }
+    }
+}
+
+static recorder_keymap_slot_t recorder_slot_from_key_event(recorder_key_t key,
+                                                           recorder_event_type_t ev_type)
+{
+    size_t base = (key == RECORDER_KEY_UP) ? 0U : (key == RECORDER_KEY_DOWN ? 3U : 6U);
+    size_t offset = (ev_type == RECORDER_EVENT_KEY_CLICK)
+                        ? 0U
+                        : (ev_type == RECORDER_EVENT_KEY_DOUBLE ? 1U : 2U);
+    return (recorder_keymap_slot_t)(base + offset);
+}
+
+static void recorder_dispatch_slot_binding(recorder_state_t *state,
+                                           const recorder_slot_binding_t *binding,
+                                           uint64_t now_ms, recorder_action_t *out_action)
+{
+    if (state == NULL || binding == NULL) {
+        return;
+    }
+
+    switch (binding->kind) {
+    case RECORDER_BIND_LOCAL:
+        if (strcmp(binding->param, "muyu") == 0) {
+            recorder_rollover_muyu_day(state, now_ms);
+            if (state->merit_count < UINT32_MAX) {
+                ++state->merit_count;
+            }
+            ++state->muyu_tap_seq;
+            if (state->muyu_unsynced_delta < UINT32_MAX) {
+                ++state->muyu_unsynced_delta;
+            }
+            state->muyu_visible = true;
+            state->muyu_until_ms = now_ms + 2500ULL;
+            if (out_action != NULL) {
+                out_action->type = RECORDER_ACTION_MUYU_TAP;
+                out_action->muyu_delta = state->muyu_unsynced_delta;
+                out_action->muyu_today = state->merit_count;
+                out_action->connection_generation = state->connection_generation;
+            }
+        } else if (strcmp(binding->param, "toggle_info") == 0) {
+            state->info_expanded = !state->info_expanded;
+        } else if (strcmp(binding->param, "home") == 0) {
+            state->info_expanded = false;
+        } else if (strcmp(binding->param, "unpair") == 0) {
+            if (state->mode != RECORDER_MODE_RECORDING && state->mode != RECORDER_MODE_PAUSED) {
+                state->unpair_confirm_open = !state->unpair_confirm_open;
+                recorder_copy_str(state->status_text, sizeof(state->status_text),
+                                  state->unpair_confirm_open ? "Confirm unpair?" : "Cancelled");
+            }
+        }
+        break;
+
+    case RECORDER_BIND_VOICE:
+        if (state->mode == RECORDER_MODE_READY && state->ble_secure) {
+            recorder_rec_mode_t rec_mode =
+                (strcmp(binding->param, "task") == 0) ? RECORDER_REC_MODE_TASK
+                                                      : RECORDER_REC_MODE_MEETING;
+            state->rec_mode = rec_mode;
+            state->session_id = recorder_next_session_id(state->session_id);
+            state->current_seq = 0U;
+            state->total_frames = 0U;
+            state->dropped_frames = 0U;
+            state->bookmark_count = 0U;
+            state->elapsed_accum_ms = 0U;
+            state->elapsed_ms = 0U;
+            state->rec_segment_start_ms = now_ms;
+            state->mode = RECORDER_MODE_RECORDING;
+            recorder_copy_str(state->status_text, sizeof(state->status_text),
+                              rec_mode == RECORDER_REC_MODE_TASK ? "Voice Task" : "Recording");
+            if (out_action != NULL) {
+                out_action->type = RECORDER_ACTION_START_RECORDING;
+                out_action->rec_mode = rec_mode;
+                out_action->session_id = state->session_id;
+                out_action->connection_generation = state->connection_generation;
+            }
+        }
+        break;
+
+    case RECORDER_BIND_WORKFLOW:
+        if (state->mode == RECORDER_MODE_READY && state->ble_secure &&
+            binding->param[0] != '\0') {
+            state->muyu_visible = false;
+            state->cheer_visible = false;
+            state->weekly_visible = false;
+            state->note_visible = true;
+            state->note_until_ms = now_ms + 12000ULL;
+            state->note_ok = true;
+            recorder_copy_str(state->note_title, sizeof(state->note_title),
+                              binding->label[0] != '\0' ? binding->label : "WORKFLOW");
+            recorder_copy_str(state->note_body, sizeof(state->note_body), "Running...");
+            if (out_action != NULL) {
+                out_action->type = RECORDER_ACTION_WORKFLOW_TRIGGER;
+                out_action->connection_generation = state->connection_generation;
+                recorder_copy_str(out_action->workflow_name, sizeof(out_action->workflow_name),
+                                  binding->param);
+            }
+        }
+        break;
+
+    case RECORDER_BIND_NONE:
+    default:
+        break;
+    }
+}
+
 void recorder_state_init(recorder_state_t *state)
 {
     if (state == NULL) {
@@ -127,6 +283,7 @@ void recorder_state_init(recorder_state_t *state)
     state->screen_awake = true;
     state->screen_until_ms = RECORDER_SCREEN_IDLE_TIMEOUT_MS;
     recorder_copy_str(state->status_text, sizeof(state->status_text), "Waiting for BLE");
+    recorder_keymap_init_defaults(state->keymap);
 }
 
 void recorder_state_restore_muyu(recorder_state_t *state, int32_t day_id,
@@ -393,6 +550,22 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         break;
     }
 
+    case RECORDER_EVENT_RX_KEYMAP_SET:
+        if (event->connection_generation != state->connection_generation || !state->ble_secure) {
+            break;
+        }
+        if (event->rx.data.keymap_set.reset) {
+            recorder_keymap_init_defaults(state->keymap);
+        } else if ((size_t)event->rx.data.keymap_set.slot < RECORDER_KEYMAP_SLOT_COUNT) {
+            state->keymap[event->rx.data.keymap_set.slot] = event->rx.data.keymap_set.binding;
+        } else {
+            break;
+        }
+        if (out_action != NULL) {
+            out_action->type = RECORDER_ACTION_KEYMAP_SAVE;
+        }
+        break;
+
     case RECORDER_EVENT_OVERFLOW:
         if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
             if (out_action != NULL) {
@@ -424,22 +597,12 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         if (state->passkey_visible || state->unpair_confirm_open) {
             break;
         }
-        if (event->key == RECORDER_KEY_UP &&
-            state->mode == RECORDER_MODE_READY &&
-            state->ble_secure) {
-            state->muyu_visible = false;
-            state->cheer_visible = false;
-            state->weekly_visible = false;
-            state->note_visible = true;
-            state->note_until_ms = now_ms + 12000ULL;
-            state->note_ok = true;
-            recorder_copy_str(state->note_title, sizeof(state->note_title), "BOOKING F18");
-            recorder_copy_str(state->note_body, sizeof(state->note_body), "Finding free room...");
-            if (out_action != NULL) {
-                out_action->type = RECORDER_ACTION_WORKFLOW_BOOK_ROOM;
-                out_action->connection_generation = state->connection_generation;
-            }
+        if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
+            break;
         }
+        recorder_dispatch_slot_binding(
+            state, &state->keymap[recorder_slot_from_key_event(event->key, event->type)],
+            now_ms, out_action);
         break;
 
     case RECORDER_EVENT_KEY_LONG:
@@ -447,53 +610,12 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         if (state->passkey_visible) {
             break;
         }
-        if (event->key == RECORDER_KEY_UP &&
-            state->mode != RECORDER_MODE_RECORDING &&
-            state->mode != RECORDER_MODE_PAUSED) {
-            state->unpair_confirm_open = !state->unpair_confirm_open;
-            recorder_copy_str(state->status_text, sizeof(state->status_text),
-                              state->unpair_confirm_open ? "Confirm unpair?" : "Cancelled");
-        } else if (event->key == RECORDER_KEY_OK &&
-                   state->mode == RECORDER_MODE_READY &&
-                   state->ble_secure) {
-            state->rec_mode = RECORDER_REC_MODE_MEETING;
-            state->session_id = recorder_next_session_id(state->session_id);
-            state->current_seq = 0U;
-            state->total_frames = 0U;
-            state->dropped_frames = 0U;
-            state->bookmark_count = 0U;
-            state->elapsed_accum_ms = 0U;
-            state->elapsed_ms = 0U;
-            state->rec_segment_start_ms = now_ms;
-            state->mode = RECORDER_MODE_RECORDING;
-            recorder_copy_str(state->status_text, sizeof(state->status_text), "Recording");
-            if (out_action != NULL) {
-                out_action->type = RECORDER_ACTION_START_RECORDING;
-                out_action->rec_mode = RECORDER_REC_MODE_MEETING;
-                out_action->session_id = state->session_id;
-                out_action->connection_generation = state->connection_generation;
-            }
-        } else if (event->key == RECORDER_KEY_DOWN &&
-                   state->mode == RECORDER_MODE_READY &&
-                   state->ble_secure) {
-            state->rec_mode = RECORDER_REC_MODE_TASK;
-            state->session_id = recorder_next_session_id(state->session_id);
-            state->current_seq = 0U;
-            state->total_frames = 0U;
-            state->dropped_frames = 0U;
-            state->bookmark_count = 0U;
-            state->elapsed_accum_ms = 0U;
-            state->elapsed_ms = 0U;
-            state->rec_segment_start_ms = now_ms;
-            state->mode = RECORDER_MODE_RECORDING;
-            recorder_copy_str(state->status_text, sizeof(state->status_text), "Voice Task");
-            if (out_action != NULL) {
-                out_action->type = RECORDER_ACTION_START_RECORDING;
-                out_action->rec_mode = RECORDER_REC_MODE_TASK;
-                out_action->session_id = state->session_id;
-                out_action->connection_generation = state->connection_generation;
-            }
+        if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
+            break;
         }
+        recorder_dispatch_slot_binding(
+            state, &state->keymap[recorder_slot_from_key_event(event->key, event->type)],
+            now_ms, out_action);
         break;
 
     case RECORDER_EVENT_KEY_CLICK:
@@ -514,9 +636,8 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
             break;
         }
 
-        if (event->key == RECORDER_KEY_OK) {
-            if (state->mode == RECORDER_MODE_RECORDING ||
-                state->mode == RECORDER_MODE_PAUSED) {
+        if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
+            if (event->key == RECORDER_KEY_OK) {
                 uint32_t final_elapsed = recorder_compute_elapsed_ms(state, now_ms);
                 if (out_action != NULL) {
                     recorder_set_stop_action(state, now_ms, RECORDER_ACTION_STOP_RECORDING,
@@ -528,90 +649,75 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
                 state->audio_level = 0U;
                 state->info_expanded = false;
                 recorder_copy_str(state->status_text, sizeof(state->status_text), "Stopped");
-            } else if (state->mode == RECORDER_MODE_ERROR) {
-                state->mode = state->ble_secure ? RECORDER_MODE_READY
-                                                : (state->ble_connected ? RECORDER_MODE_PAIRING
-                                                                        : RECORDER_MODE_OFFLINE);
-                state->info_expanded = false;
-                recorder_copy_str(state->status_text, sizeof(state->status_text),
-                                  state->mode == RECORDER_MODE_READY ? "Ready to record"
-                                                                     : "Waiting for BLE");
-            } else {
-                state->info_expanded = false;
+            } else if (event->key == RECORDER_KEY_UP) {
+                if (state->mode == RECORDER_MODE_RECORDING) {
+                    state->elapsed_ms = recorder_compute_elapsed_ms(state, now_ms);
+                    state->elapsed_accum_ms = state->elapsed_ms;
+                    state->mode = RECORDER_MODE_PAUSED;
+                    state->audio_level = 0U;
+                    recorder_copy_str(state->status_text, sizeof(state->status_text), "Paused");
+                    if (out_action != NULL) {
+                        out_action->type = RECORDER_ACTION_PAUSE_RECORDING;
+                        out_action->session_id = state->session_id;
+                        out_action->connection_generation = state->connection_generation;
+                    }
+                } else {
+                    state->rec_segment_start_ms = now_ms;
+                    state->mode = RECORDER_MODE_RECORDING;
+                    recorder_copy_str(state->status_text, sizeof(state->status_text), "Recording");
+                    if (out_action != NULL) {
+                        out_action->type = RECORDER_ACTION_RESUME_RECORDING;
+                        out_action->session_id = state->session_id;
+                        out_action->connection_generation = state->connection_generation;
+                    }
+                }
+            } else if (event->key == RECORDER_KEY_DOWN) {
+                if (state->rec_mode == RECORDER_REC_MODE_TASK) {
+                    uint32_t final_elapsed = recorder_compute_elapsed_ms(state, now_ms);
+                    if (out_action != NULL) {
+                        recorder_set_stop_action(state, now_ms, RECORDER_ACTION_STOP_RECORDING,
+                                                 RECORDER_STOP_USER, out_action);
+                    }
+                    state->elapsed_ms = final_elapsed;
+                    state->elapsed_accum_ms = final_elapsed;
+                    state->mode = state->ble_secure ? RECORDER_MODE_READY : RECORDER_MODE_OFFLINE;
+                    state->audio_level = 0U;
+                    state->info_expanded = false;
+                    recorder_copy_str(state->status_text, sizeof(state->status_text), "Creating task");
+                } else if (state->mode == RECORDER_MODE_RECORDING) {
+                    uint32_t elapsed = recorder_compute_elapsed_ms(state, now_ms);
+                    state->elapsed_ms = elapsed;
+                    if (state->bookmark_count < UINT32_MAX) {
+                        ++state->bookmark_count;
+                    }
+                    (void)snprintf(state->status_text, sizeof(state->status_text),
+                                   "Bookmark #%lu", (unsigned long)state->bookmark_count);
+                    if (out_action != NULL) {
+                        out_action->type = RECORDER_ACTION_MARK;
+                        out_action->session_id = state->session_id;
+                        out_action->seq = state->current_seq;
+                        out_action->elapsed_ms = elapsed;
+                        out_action->connection_generation = state->connection_generation;
+                    }
+                }
             }
-        } else if (event->key == RECORDER_KEY_UP) {
-            if (state->mode == RECORDER_MODE_RECORDING) {
-                state->elapsed_ms = recorder_compute_elapsed_ms(state, now_ms);
-                state->elapsed_accum_ms = state->elapsed_ms;
-                state->mode = RECORDER_MODE_PAUSED;
-                state->audio_level = 0U;
-                recorder_copy_str(state->status_text, sizeof(state->status_text), "Paused");
-                if (out_action != NULL) {
-                    out_action->type = RECORDER_ACTION_PAUSE_RECORDING;
-                    out_action->session_id = state->session_id;
-                    out_action->connection_generation = state->connection_generation;
-                }
-            } else if (state->mode == RECORDER_MODE_PAUSED) {
-                state->rec_segment_start_ms = now_ms;
-                state->mode = RECORDER_MODE_RECORDING;
-                recorder_copy_str(state->status_text, sizeof(state->status_text), "Recording");
-                if (out_action != NULL) {
-                    out_action->type = RECORDER_ACTION_RESUME_RECORDING;
-                    out_action->session_id = state->session_id;
-                    out_action->connection_generation = state->connection_generation;
-                }
-            } else {
-                recorder_rollover_muyu_day(state, now_ms);
-                if (state->merit_count < UINT32_MAX) {
-                    ++state->merit_count;
-                }
-                ++state->muyu_tap_seq;
-                if (state->muyu_unsynced_delta < UINT32_MAX) {
-                    ++state->muyu_unsynced_delta;
-                }
-                state->muyu_visible = true;
-                state->muyu_until_ms = now_ms + 2500ULL;
-                if (out_action != NULL) {
-                    out_action->type = RECORDER_ACTION_MUYU_TAP;
-                    out_action->muyu_delta = state->muyu_unsynced_delta;
-                    out_action->muyu_today = state->merit_count;
-                    out_action->connection_generation = state->connection_generation;
-                }
-            }
-        } else if (event->key == RECORDER_KEY_DOWN) {
-            if ((state->mode == RECORDER_MODE_RECORDING ||
-                 state->mode == RECORDER_MODE_PAUSED) &&
-                state->rec_mode == RECORDER_REC_MODE_TASK) {
-                uint32_t final_elapsed = recorder_compute_elapsed_ms(state, now_ms);
-                if (out_action != NULL) {
-                    recorder_set_stop_action(state, now_ms, RECORDER_ACTION_STOP_RECORDING,
-                                             RECORDER_STOP_USER, out_action);
-                }
-                state->elapsed_ms = final_elapsed;
-                state->elapsed_accum_ms = final_elapsed;
-                state->mode = state->ble_secure ? RECORDER_MODE_READY : RECORDER_MODE_OFFLINE;
-                state->audio_level = 0U;
-                state->info_expanded = false;
-                recorder_copy_str(state->status_text, sizeof(state->status_text), "Creating task");
-            } else if (state->mode == RECORDER_MODE_RECORDING) {
-                uint32_t elapsed = recorder_compute_elapsed_ms(state, now_ms);
-                state->elapsed_ms = elapsed;
-                if (state->bookmark_count < UINT32_MAX) {
-                    ++state->bookmark_count;
-                }
-                (void)snprintf(state->status_text, sizeof(state->status_text),
-                               "Bookmark #%lu", (unsigned long)state->bookmark_count);
-                if (out_action != NULL) {
-                    out_action->type = RECORDER_ACTION_MARK;
-                    out_action->session_id = state->session_id;
-                    out_action->seq = state->current_seq;
-                    out_action->elapsed_ms = elapsed;
-                    out_action->connection_generation = state->connection_generation;
-                }
-            } else {
-                state->info_expanded = !state->info_expanded;
-            }
+            break;
         }
+
+        if (event->key == RECORDER_KEY_OK && state->mode == RECORDER_MODE_ERROR) {
+            state->mode = state->ble_secure ? RECORDER_MODE_READY
+                                            : (state->ble_connected ? RECORDER_MODE_PAIRING
+                                                                    : RECORDER_MODE_OFFLINE);
+            state->info_expanded = false;
+            recorder_copy_str(state->status_text, sizeof(state->status_text),
+                              state->mode == RECORDER_MODE_READY ? "Ready to record"
+                                                                 : "Waiting for BLE");
+            break;
+        }
+
+        recorder_dispatch_slot_binding(
+            state, &state->keymap[recorder_slot_from_key_event(event->key, event->type)],
+            now_ms, out_action);
         break;
     }
 

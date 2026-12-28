@@ -113,6 +113,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.folotoy.passportrecorder.BuildConfig
 import com.folotoy.passportrecorder.ble.ConnectionState
+import com.folotoy.passportrecorder.ble.KeymapBinding
+import com.folotoy.passportrecorder.ble.KeymapPresets
+import com.folotoy.passportrecorder.ble.KeymapSlot
+import com.folotoy.passportrecorder.ble.KeymapStore
 import com.folotoy.passportrecorder.ble.RecorderBleService
 import com.folotoy.passportrecorder.ble.RecorderUiState
 import com.folotoy.passportrecorder.ble.RecordingPhase
@@ -148,6 +152,7 @@ class MainActivity : ComponentActivity() {
     private var nfcWritingActive by mutableStateOf(false)
     private lateinit var feishuSyncManager: FeishuSyncManager
     private lateinit var feishuTaskManager: FeishuTaskManager
+    private lateinit var keymapStore: KeymapStore
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -176,6 +181,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         feishuSyncManager = FeishuSyncManager.getInstance(applicationContext)
         feishuTaskManager = FeishuTaskManager.getInstance(applicationContext)
+        keymapStore = KeymapStore(applicationContext)
         MuyuTracker.refresh(applicationContext)
         MuyuTracker.scheduleNextMondayTenAm(applicationContext)
         MuyuTracker.checkAndDeliverMondayEasterEgg(applicationContext, forcePreview = false)
@@ -189,6 +195,7 @@ class MainActivity : ComponentActivity() {
                 val feishuSyncMap by feishuSyncManager.syncMap.collectAsStateWithLifecycle()
                 val voiceTaskUiState by feishuTaskManager.uiState.collectAsStateWithLifecycle()
                 val muyuUiState by MuyuTracker.uiState.collectAsStateWithLifecycle()
+                val keymapBindings by keymapStore.bindings.collectAsStateWithLifecycle()
 
                 PassportRecorderApp(
                     selectedTab = selectedTab,
@@ -295,7 +302,26 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
-                    onOpenMinuteUrl = { url -> openExternalUrl(url) }
+                    onOpenMinuteUrl = { url -> openExternalUrl(url) },
+                    keymapBindings = keymapBindings,
+                    onUpdateKeymapSlot = { slot, binding ->
+                        keymapStore.updateSlot(slot, binding)
+                        val pushed = bleService?.pushSingleKeymapSlot(slot, binding) == true
+                        Toast.makeText(
+                            this,
+                            if (pushed) "已同步 ${slot.displayName} 到工牌" else "已保存（连接工牌后自动同步）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onSyncAllKeymap = {
+                        bleService?.syncKeymapToDevice(keymapStore.current())
+                        Toast.makeText(this, "正在同步全部 9 个键位到工牌…", Toast.LENGTH_SHORT).show()
+                    },
+                    onResetKeymapDefaults = {
+                        keymapStore.resetDefaults()
+                        bleService?.resetKeymapOnDevice()
+                        Toast.makeText(this, "已恢复默认键位配置", Toast.LENGTH_SHORT).show()
+                    }
                 )
 
                 val oauthUrl = feishuOAuthUrl
@@ -641,6 +667,7 @@ private enum class MainTab(val title: String) {
 
 private enum class SecondaryPage(val title: String) {
     FEISHU("飞书妙记同步"),
+    KEYMAP("按键自定义"),
     NFC("NFC 电子工卡"),
     PERMISSIONS("权限与后台保活")
 }
@@ -686,7 +713,11 @@ private fun PassportRecorderApp(
     onUploadToFeishu: (RecordingItem) -> Unit,
     onRetryVoiceTask: () -> Unit,
     onTestCreateTask: () -> Unit,
-    onOpenMinuteUrl: (String) -> Unit
+    onOpenMinuteUrl: (String) -> Unit,
+    keymapBindings: Map<KeymapSlot, KeymapBinding>,
+    onUpdateKeymapSlot: (KeymapSlot, KeymapBinding) -> Unit,
+    onSyncAllKeymap: () -> Unit,
+    onResetKeymapDefaults: () -> Unit
 ) {
     Scaffold(
         topBar = {
@@ -747,6 +778,17 @@ private fun PassportRecorderApp(
                     onCopyRedirectUri = onCopyFeishuRedirectUri,
                     onToggleAutoUpload = onToggleFeishuAutoUpload,
                     onTestCreateTask = onTestCreateTask
+                )
+            }
+
+            SecondaryPage.KEYMAP -> {
+                KeymapSettingsSubPage(
+                    modifier = Modifier.padding(innerPadding),
+                    isConnected = state.connectionState == ConnectionState.CONNECTED,
+                    bindings = keymapBindings,
+                    onUpdateSlot = onUpdateKeymapSlot,
+                    onSyncAll = onSyncAllKeymap,
+                    onResetDefaults = onResetKeymapDefaults
                 )
             }
 
@@ -921,6 +963,15 @@ private fun PassportRecorderApp(
                                 title = "飞书妙记同步",
                                 subtitle = feishuAuthState.statusDetail,
                                 onClick = { onOpenSubPage(SecondaryPage.FEISHU) }
+                            )
+                        }
+
+                        item {
+                            SettingsMenuRowCard(
+                                icon = Icons.Rounded.Settings,
+                                title = "按键自定义（声明式绑定）",
+                                subtitle = "自由配置 3 键 × 3 手势（免刷固件热生效）",
+                                onClick = { onOpenSubPage(SecondaryPage.KEYMAP) }
                             )
                         }
 
@@ -2308,5 +2359,183 @@ private fun formatBytes(bytes: Long): String {
         bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
         bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
         else -> "$bytes B"
+    }
+}
+
+@Composable
+private fun KeymapSettingsSubPage(
+    modifier: Modifier = Modifier,
+    isConnected: Boolean,
+    bindings: Map<KeymapSlot, KeymapBinding>,
+    onUpdateSlot: (KeymapSlot, KeymapBinding) -> Unit,
+    onSyncAll: () -> Unit,
+    onResetDefaults: () -> Unit
+) {
+    var editingSlot by remember { mutableStateOf<KeymapSlot?>(null) }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "声明式按键绑定",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "点击任意键位槽可随时切换绑定的工作流、语音路由或本地动作，保存后通过 BLE 自动下发并持久化到工牌 NVS（录音进行中仍保留停止/暂停安全控制）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onSyncAll,
+                            enabled = isConnected
+                        ) {
+                            Text("同步全部到工牌")
+                        }
+                        OutlinedButton(onClick = onResetDefaults) {
+                            Text("恢复默认")
+                        }
+                    }
+                }
+            }
+        }
+
+        items(KeymapSlot.values().toList()) { slot ->
+            val current = bindings[slot] ?: KeymapPresets.DEFAULTS[slot] ?: KeymapPresets.NONE
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { editingSlot = slot }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = slot.displayName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = current.displayTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Text(
+                        text = current.kind.uppercase(Locale.US),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+
+    val slotToEdit = editingSlot
+    if (slotToEdit != null) {
+        var customWfName by remember(slotToEdit) { mutableStateOf("") }
+        var customWfLabel by remember(slotToEdit) { mutableStateOf("") }
+        Dialog(onDismissRequest = { editingSlot = null }) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        Text(
+                            text = "绑定 ${slotToEdit.displayName}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    items(KeymapPresets.ALL) { preset ->
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateSlot(slotToEdit, preset)
+                                editingSlot = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = preset.displayTitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    item {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            text = "自定义工作流（对应 workflows.json 中的名称）",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        OutlinedTextField(
+                            value = customWfName,
+                            onValueChange = { customWfName = it.lowercase(Locale.US).filter { c -> c in 'a'..'z' || c in '0'..'9' || c == '_' || c == '-' } },
+                            label = { Text("工作流名（如 check_leave）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = customWfLabel,
+                            onValueChange = { customWfLabel = it.take(20) },
+                            label = { Text("工牌屏幕等待文案（英文，可选）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = { editingSlot = null }) {
+                                Text("取消")
+                            }
+                            Button(
+                                enabled = customWfName.isNotBlank(),
+                                onClick = {
+                                    val lbl = customWfLabel.ifBlank { customWfName.uppercase(Locale.US).take(16) }
+                                    onUpdateSlot(
+                                        slotToEdit,
+                                        KeymapBinding(
+                                            kind = "workflow",
+                                            param = customWfName,
+                                            label = lbl,
+                                            displayTitle = KeymapPresets.resolveDisplayTitle("workflow", customWfName)
+                                        )
+                                    )
+                                    editingSlot = null
+                                }
+                            ) {
+                                Text("绑定自定义")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

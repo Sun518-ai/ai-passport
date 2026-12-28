@@ -7,6 +7,34 @@
 #define RECORDER_JSON_LINE_MAX 256U
 #define RECORDER_ACK_FILE_MAX 64U
 #define RECORDER_ACK_ERROR_MAX 64U
+#define RECORDER_KEYMAP_SLOT_COUNT 9U
+#define RECORDER_KEYMAP_PARAM_MAX 32U
+#define RECORDER_KEYMAP_LABEL_MAX 24U
+
+typedef enum {
+    RECORDER_SLOT_UP_CLICK = 0,
+    RECORDER_SLOT_UP_DOUBLE,
+    RECORDER_SLOT_UP_LONG,
+    RECORDER_SLOT_DOWN_CLICK,
+    RECORDER_SLOT_DOWN_DOUBLE,
+    RECORDER_SLOT_DOWN_LONG,
+    RECORDER_SLOT_OK_CLICK,
+    RECORDER_SLOT_OK_DOUBLE,
+    RECORDER_SLOT_OK_LONG,
+} recorder_keymap_slot_t;
+
+typedef enum {
+    RECORDER_BIND_NONE = 0,
+    RECORDER_BIND_LOCAL,
+    RECORDER_BIND_VOICE,
+    RECORDER_BIND_WORKFLOW,
+} recorder_bind_kind_t;
+
+typedef struct {
+    recorder_bind_kind_t kind;
+    char param[RECORDER_KEYMAP_PARAM_MAX];
+    char label[RECORDER_KEYMAP_LABEL_MAX];
+} recorder_slot_binding_t;
 
 typedef enum {
     RECORDER_STOP_USER = 0,
@@ -27,6 +55,7 @@ typedef enum {
     RECORDER_RX_CHEER,
     RECORDER_RX_MUYU_WEEKLY,
     RECORDER_RX_NOTE_ACK,
+    RECORDER_RX_KEYMAP_SET,
 } recorder_rx_cmd_t;
 
 typedef struct {
@@ -68,6 +97,11 @@ typedef struct {
             char title[32];
             char body[64];
         } note_ack;
+        struct {
+            bool reset;
+            recorder_keymap_slot_t slot;
+            recorder_slot_binding_t binding;
+        } keymap_set;
     } data;
 } recorder_rx_message_t;
 

@@ -415,13 +415,65 @@ static void test_up_double_click_triggers_book_room_workflow(void)
     ev.type = RECORDER_EVENT_KEY_DOUBLE;
     ev.key = RECORDER_KEY_UP;
     recorder_state_reduce(&state, &ev, 30000ULL, &act);
-    assert(act.type == RECORDER_ACTION_WORKFLOW_BOOK_ROOM);
+    assert(act.type == RECORDER_ACTION_WORKFLOW_TRIGGER);
+    assert(strcmp(act.workflow_name, "book_room") == 0);
     assert(act.connection_generation == 15U);
     assert(state.note_visible);
     assert(state.screen_awake);
-    assert(recorder_protocol_format_workflow(json, sizeof(json), &len, "book_room"));
+    assert(recorder_protocol_format_workflow(json, sizeof(json), &len, act.workflow_name));
     assert(strstr(json, "\"cmd\":\"workflow/trigger\"") != NULL);
     assert(strstr(json, "\"name\":\"book_room\"") != NULL);
+}
+
+static void test_declarative_keymap_remap_and_reset(void)
+{
+    recorder_state_t state;
+    recorder_event_t ev;
+    recorder_action_t act;
+
+    recorder_state_init(&state);
+    bring_to_ready(&state, 20U);
+
+    /* Stale generation keymap update must be ignored. */
+    memset(&ev, 0, sizeof(ev));
+    ev.type = RECORDER_EVENT_RX_KEYMAP_SET;
+    ev.connection_generation = 19U;
+    ev.rx.type = RECORDER_RX_KEYMAP_SET;
+    ev.rx.data.keymap_set.slot = RECORDER_SLOT_DOWN_DOUBLE;
+    ev.rx.data.keymap_set.binding.kind = RECORDER_BIND_WORKFLOW;
+    strcpy(ev.rx.data.keymap_set.binding.param, "daily_brief");
+    strcpy(ev.rx.data.keymap_set.binding.label, "BRIEF");
+    recorder_state_reduce(&state, &ev, 31000ULL, &act);
+    assert(act.type == RECORDER_ACTION_NONE);
+
+    /* Matching generation remaps DOWN double click to daily_brief and requests NVS save. */
+    ev.connection_generation = 20U;
+    recorder_state_reduce(&state, &ev, 31100ULL, &act);
+    assert(act.type == RECORDER_ACTION_KEYMAP_SAVE);
+
+    memset(&ev, 0, sizeof(ev));
+    ev.type = RECORDER_EVENT_KEY_DOUBLE;
+    ev.key = RECORDER_KEY_DOWN;
+    recorder_state_reduce(&state, &ev, 31200ULL, &act);
+    assert(act.type == RECORDER_ACTION_WORKFLOW_TRIGGER);
+    assert(strcmp(act.workflow_name, "daily_brief") == 0);
+    assert(strcmp(state.note_title, "BRIEF") == 0);
+
+    /* Reset restores default down_double -> today_agenda. */
+    memset(&ev, 0, sizeof(ev));
+    ev.type = RECORDER_EVENT_RX_KEYMAP_SET;
+    ev.connection_generation = 20U;
+    ev.rx.type = RECORDER_RX_KEYMAP_SET;
+    ev.rx.data.keymap_set.reset = true;
+    recorder_state_reduce(&state, &ev, 31300ULL, &act);
+    assert(act.type == RECORDER_ACTION_KEYMAP_SAVE);
+
+    memset(&ev, 0, sizeof(ev));
+    ev.type = RECORDER_EVENT_KEY_DOUBLE;
+    ev.key = RECORDER_KEY_DOWN;
+    recorder_state_reduce(&state, &ev, 31400ULL, &act);
+    assert(act.type == RECORDER_ACTION_WORKFLOW_TRIGGER);
+    assert(strcmp(act.workflow_name, "today_agenda") == 0);
 }
 
 int main(void)
@@ -435,6 +487,7 @@ int main(void)
     test_muyu_daily_rollover_and_sync();
     test_screen_auto_sleep_and_wake();
     test_up_double_click_triggers_book_room_workflow();
+    test_declarative_keymap_remap_and_reset();
     printf("test_recorder_state: PASS\n");
     return 0;
 }

@@ -39,6 +39,7 @@ typedef enum {
     RECORDER_EVENT_RX_CHEER,
     RECORDER_EVENT_RX_MUYU_WEEKLY,
     RECORDER_EVENT_RX_NOTE_ACK,
+    RECORDER_EVENT_RX_KEYMAP_SET,
     RECORDER_EVENT_OVERFLOW,
     RECORDER_EVENT_AUDIO_ERROR,
 } recorder_event_type_t;
@@ -67,7 +68,8 @@ typedef enum {
     RECORDER_ACTION_MUYU_SYNC,
     RECORDER_ACTION_MUYU_WEEKLY,
     RECORDER_ACTION_NOTE_ACK,
-    RECORDER_ACTION_WORKFLOW_BOOK_ROOM,
+    RECORDER_ACTION_WORKFLOW_TRIGGER,
+    RECORDER_ACTION_KEYMAP_SAVE,
     RECORDER_ACTION_CHEER,
 } recorder_action_type_t;
 
@@ -83,6 +85,7 @@ typedef struct {
     uint32_t muyu_delta;
     uint32_t muyu_today;
     recorder_stop_reason_t stop_reason;
+    char workflow_name[RECORDER_KEYMAP_PARAM_MAX];
 } recorder_action_t;
 
 typedef struct {
@@ -140,6 +143,7 @@ typedef struct {
     char last_ack_file[RECORDER_ACK_FILE_MAX];
     char last_ack_error[RECORDER_ACK_ERROR_MAX];
     char status_text[RECORDER_STATUS_TEXT_MAX];
+    recorder_slot_binding_t keymap[RECORDER_KEYMAP_SLOT_COUNT];
 } recorder_state_t;
 
 typedef struct {
@@ -184,6 +188,9 @@ typedef struct {
 
 const char *recorder_mode_to_string(recorder_mode_t mode);
 void recorder_state_init(recorder_state_t *state);
+void recorder_keymap_init_defaults(recorder_slot_binding_t keymap[RECORDER_KEYMAP_SLOT_COUNT]);
+void recorder_state_restore_keymap(
+    recorder_state_t *state, const recorder_slot_binding_t keymap[RECORDER_KEYMAP_SLOT_COUNT]);
 void recorder_state_restore_muyu(recorder_state_t *state, int32_t day_id,
                                  uint32_t today_count, uint32_t unsynced_delta);
 void recorder_state_update_telemetry(recorder_state_t *state, uint8_t audio_level,

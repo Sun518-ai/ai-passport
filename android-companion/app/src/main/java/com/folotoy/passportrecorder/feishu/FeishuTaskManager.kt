@@ -328,7 +328,7 @@ class FeishuTaskManager private constructor(private val appContext: Context) {
                     id = msgId.ifBlank { UUID.randomUUID().toString() },
                     summary = "⚡ 一键工作流：$workflowName",
                     taskUrl = null,
-                    dueHint = "正在执行预定 F18 空闲会议室…",
+                    dueHint = "正在执行工作流：$workflowName…",
                     createdAtMs = System.currentTimeMillis()
                 )
                 _uiState.update { state ->

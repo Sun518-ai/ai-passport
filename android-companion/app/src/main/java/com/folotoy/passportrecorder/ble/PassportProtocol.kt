@@ -319,4 +319,36 @@ object PassportProtocol {
         }
         return (json.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
     }
+
+    /**
+     * Builds a declarative `config/keymap` command to bind one of the 9 hardware button slots.
+     */
+    fun buildKeymapSet(
+        slotWireId: String,
+        kind: String,
+        param: String,
+        label: String = ""
+    ): ByteArray {
+        val json = JSONObject().apply {
+            put("cmd", "config/keymap")
+            put("slot", slotWireId)
+            put("kind", kind)
+            put("param", param.take(31))
+            if (label.isNotBlank()) {
+                put("label", label.take(23))
+            }
+        }
+        return (json.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+    }
+
+    /**
+     * Builds a `config/keymap` reset command restoring factory slot defaults on the device.
+     */
+    fun buildKeymapReset(): ByteArray {
+        val json = JSONObject().apply {
+            put("cmd", "config/keymap")
+            put("reset", true)
+        }
+        return (json.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+    }
 }

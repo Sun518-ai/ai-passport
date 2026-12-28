@@ -30,8 +30,8 @@ import urllib.request
 import uuid
 from typing import Callable, Optional
 
-from book_room import run_book_room_workflow
 from tts_adpcm import synthesize_tts_adpcm
+from workflows import run_declared_workflow
 
 DEFAULT_ALLOW_USER = ""
 DEFAULT_PAIPAI_USER_ID = ""
@@ -566,14 +566,10 @@ def dispatch_workflow_or_codex(
     codex_runner: Callable[[str], tuple[bool, str]],
     workdir: str = "",
 ) -> tuple[bool, str]:
-    """Runs deterministic local workflows directly (zero LLM); falls back to Codex for free-form prompts."""
+    """Runs declarative workflows from workflows.json; falls back to Codex for free-form prompts."""
     if prompt.startswith(WORKFLOW_PREFIX):
         wf_name = prompt[len(WORKFLOW_PREFIX) :].strip().lower()
-        if wf_name == "book_room":
-            print("[bridge] Executing deterministic workflow: book_room (zero LLM)", flush=True)
-            res = run_book_room_workflow(repo_root=workdir or os.getcwd())
-            return res.ok, res.message
-        return False, f"未知工作流：{wf_name}\nDEVICE: Unknown workflow"
+        return run_declared_workflow(wf_name, codex_runner=codex_runner, workdir=workdir)
     return codex_runner(prompt)
 
 

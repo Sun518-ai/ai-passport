@@ -10,3 +10,4 @@ dependencies.lock
 **/__pycache__/
 *.pyc
 main/local_assets/
+tools/feishu_codex_bridge/workflows.local.json

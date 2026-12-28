@@ -688,8 +688,9 @@ class RecorderBleService : Service() {
         }
         updateForegroundNotification()
 
-        // Send initial wall-clock time sync to device.
+        // Send initial wall-clock time sync and declarative button keymap to device.
         sendTimeSync()
+        syncKeymapToDevice()
 
         // If already connected to 'coast' Wi-Fi, trigger the cheer greeting once.
         val currentSsid = readCurrentWifiSsid()
@@ -717,6 +718,38 @@ class RecorderBleService : Service() {
             durationMs = durationMs
         )
         return writeControlRx(payload)
+    }
+
+    fun syncKeymapToDevice(bindings: Map<KeymapSlot, KeymapBinding>? = null) {
+        val map = bindings ?: KeymapStore(applicationContext).current()
+        serviceScope.launch(ioDispatcher) {
+            delay(180L)
+            for ((slot, binding) in map) {
+                val payload = PassportProtocol.buildKeymapSet(
+                    slotWireId = slot.wireId,
+                    kind = binding.kind,
+                    param = binding.param,
+                    label = binding.label
+                )
+                writeControlRx(payload)
+                delay(45L)
+            }
+            Log.i(TAG, "Synced ${map.size} declarative keymap slots to device")
+        }
+    }
+
+    fun pushSingleKeymapSlot(slot: KeymapSlot, binding: KeymapBinding): Boolean {
+        val payload = PassportProtocol.buildKeymapSet(
+            slotWireId = slot.wireId,
+            kind = binding.kind,
+            param = binding.param,
+            label = binding.label
+        )
+        return writeControlRx(payload)
+    }
+
+    fun resetKeymapOnDevice(): Boolean {
+        return writeControlRx(PassportProtocol.buildKeymapReset())
     }
 
     @SuppressLint("MissingPermission")
