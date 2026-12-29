@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BRIDGE_LABEL="com.folotoy.ai-passport-bridge"
+STUDIO_LABEL="com.folotoy.ai-passport-studio"
+SELF_PATH="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+PKG_DIR="$(cd "$(dirname "$SELF_PATH")/.." && pwd)"
+BRIDGE_SCRIPT="$PKG_DIR/bridge/bridge.py"
+STUDIO_SCRIPT="$PKG_DIR/studio/server.py"
+PYTHON_BIN="$(command -v python3)"
+PLIST_DIR="$HOME/Library/LaunchAgents"
+BRIDGE_PLIST="$PLIST_DIR/$BRIDGE_LABEL.plist"
+STUDIO_PLIST="$PLIST_DIR/$STUDIO_LABEL.plist"
+BRIDGE_LOG="/tmp/ai-passport-bridge.log"
+STUDIO_LOG="/tmp/ai-passport-studio.log"
+STUDIO_PORT="${AI_PASSPORT_STUDIO_PORT:-8765}"
+USER_HOME_DIR="$HOME/.ai-passport"
+UID_NUM="$(id -u)"
+DAEMON_PATH="$PATH"
+WORKDIR="${AI_PASSPORT_WORKDIR:-$PWD}"
+
+mkdir -p "$USER_HOME_DIR"
+
+write_plist() {
+    local label="$1"
+    local plist="$2"
+    local log_file="$3"
+    shift 3
+    mkdir -p "$PLIST_DIR"
+    {
+        cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+EOF
+        for arg in "$@"; do
+            printf '        <string>%s</string>\n' "$arg"
+        done
+        cat <<EOF
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$WORKDIR</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>$DAEMON_PATH</string>
+        <key>HOME</key>
+        <string>$HOME</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+        <key>LARK_CLI_NO_PROXY</key>
+        <string>1</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>AI_PASSPORT_HOME</key>
+        <string>$USER_HOME_DIR</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$log_file</string>
+    <key>StandardErrorPath</key>
+    <string>$log_file</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
+EOF
+    } > "$plist"
+}
+
+bootout_wait() {
+    local label="$1"
+    if launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
+        launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6; do
+            launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1 || break
+            sleep 0.4
+        done
+    fi
+}
+
+start_studio_daemon() {
+    write_plist "$STUDIO_LABEL" "$STUDIO_PLIST" "$STUDIO_LOG" \
+        "$PYTHON_BIN" "-u" "$STUDIO_SCRIPT" "--port" "$STUDIO_PORT" "--no-open"
+    bootout_wait "$STUDIO_LABEL"
+    launchctl bootstrap "gui/$UID_NUM" "$STUDIO_PLIST"
+    launchctl kickstart -k "gui/$UID_NUM/$STUDIO_LABEL" 2>/dev/null || true
+}
+
+start_bridge_daemon() {
+    write_plist "$BRIDGE_LABEL" "$BRIDGE_PLIST" "$BRIDGE_LOG" \
+        "$PYTHON_BIN" "-u" "$BRIDGE_SCRIPT" "--workdir" "$WORKDIR"
+    bootout_wait "$BRIDGE_LABEL"
+    launchctl bootstrap "gui/$UID_NUM" "$BRIDGE_PLIST"
+    launchctl kickstart -k "gui/$UID_NUM/$BRIDGE_LABEL" 2>/dev/null || true
+}
+
+cmd_init() {
+    local cfg="$USER_HOME_DIR/config.properties"
+    if [ -f "$cfg" ]; then
+        echo "Config already exists: $cfg"
+        return 0
+    fi
+    cat > "$cfg" <<'EOF'
+# AI Passport local configuration (private, kept in ~/.ai-passport/)
+feishu.appId=<YOUR_FEISHU_APP_ID>
+feishu.appSecret=<YOUR_FEISHU_APP_SECRET>
+feishu.groupWebhook=<YOUR_FEISHU_GROUP_WEBHOOK_URL>
+feishu.paipaiP2pChatId=<YOUR_P2P_CHAT_ID>
+feishu.flashGroupChatId=<YOUR_GROUP_CHAT_ID>
+feishu.allowUserOpenId=<YOUR_USER_OPEN_ID>
+feishu.paipaiUserOpenId=<YOUR_APP_USER_OPEN_ID>
+workflow.city=<YOUR_CITY>
+workflow.building=<YOUR_OFFICE_BUILDING>
+workflow.floor=<YOUR_FLOOR>
+EOF
+    echo "Created config template: $cfg"
+    echo "Edit it with your Feishu & room settings, then run: ai-passport start"
+}
+
+cmd_start() {
+    start_bridge_daemon
+    if [ "${1:-}" != "--no-studio" ]; then
+        start_studio_daemon
+        echo "ai-passport bridge started ($BRIDGE_LABEL)"
+        echo "ai-passport studio started: http://127.0.0.1:$STUDIO_PORT"
+    else
+        echo "ai-passport bridge started ($BRIDGE_LABEL)"
+    fi
+    echo "Logs: $BRIDGE_LOG"
+}
+
+cmd_stop() {
+    bootout_wait "$BRIDGE_LABEL"
+    pkill -f "$BRIDGE_SCRIPT" 2>/dev/null || true
+    echo "ai-passport bridge stopped."
+    if [ "${1:-}" = "--all" ]; then
+        bootout_wait "$STUDIO_LABEL"
+        pkill -f "$STUDIO_SCRIPT" 2>/dev/null || true
+        echo "ai-passport studio stopped."
+    fi
+}
+
+cmd_restart() {
+    cmd_stop
+    sleep 1
+    start_bridge_daemon
+    echo "ai-passport bridge restarted ($BRIDGE_LABEL)"
+}
+
+cmd_status() {
+    if launchctl print "gui/$UID_NUM/$BRIDGE_LABEL" >/tmp/.ai-passport-launchctl.out 2>&1; then
+        local pid state
+        pid="$(awk '/pid =/ {print $3; exit}' /tmp/.ai-passport-launchctl.out)"
+        state="$(awk '/state =/ {print $3; exit}' /tmp/.ai-passport-launchctl.out)"
+        echo "Bridge:  ${state:-unknown} (pid=${pid:-none}) [$BRIDGE_LABEL]"
+    else
+        echo "Bridge:  stopped"
+    fi
+    if launchctl print "gui/$UID_NUM/$STUDIO_LABEL" >/tmp/.ai-passport-studio.out 2>&1; then
+        local spid sstate
+        spid="$(awk '/pid =/ {print $3; exit}' /tmp/.ai-passport-studio.out)"
+        sstate="$(awk '/state =/ {print $3; exit}' /tmp/.ai-passport-studio.out)"
+        echo "Studio:  ${sstate:-unknown} (pid=${spid:-none}) -> http://127.0.0.1:$STUDIO_PORT"
+    else
+        echo "Studio:  stopped (run 'ai-passport studio' to launch)"
+    fi
+    echo "Config:  $USER_HOME_DIR"
+    echo "Log:     $BRIDGE_LOG"
+    if [ -f "$BRIDGE_LOG" ]; then
+        echo "--- Recent bridge logs ---"
+        tail -n 6 "$BRIDGE_LOG"
+    fi
+}
+
+cmd_logs() {
+    if [ ! -f "$BRIDGE_LOG" ]; then
+        echo "No log file yet at $BRIDGE_LOG"
+        return 1
+    fi
+    if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
+        exec tail -f "$BRIDGE_LOG"
+    else
+        tail -n 50 "$BRIDGE_LOG"
+    fi
+}
+
+cmd_studio() {
+    if [ "${1:-}" = "--foreground" ]; then
+        shift
+        exec env PATH="$DAEMON_PATH" LARK_CLI_NO_PROXY=1 PYTHONUNBUFFERED=1 \
+            AI_PASSPORT_HOME="$USER_HOME_DIR" \
+            "$PYTHON_BIN" -u "$STUDIO_SCRIPT" --port "$STUDIO_PORT" "$@"
+    fi
+    if ! launchctl print "gui/$UID_NUM/$STUDIO_LABEL" >/dev/null 2>&1; then
+        start_studio_daemon
+        sleep 0.8
+    fi
+    echo "AI Passport Studio: http://127.0.0.1:$STUDIO_PORT"
+    if [ "${1:-}" != "--no-open" ]; then
+        open "http://127.0.0.1:$STUDIO_PORT" 2>/dev/null || true
+    fi
+}
+
+cmd_run() {
+    exec env PATH="$DAEMON_PATH" LARK_CLI_NO_PROXY=1 PYTHONUNBUFFERED=1 \
+        AI_PASSPORT_HOME="$USER_HOME_DIR" \
+        "$PYTHON_BIN" -u "$BRIDGE_SCRIPT" --workdir "$WORKDIR" "$@"
+}
+
+cmd_uninstall() {
+    cmd_stop --all
+    rm -f "$BRIDGE_PLIST" "$STUDIO_PLIST"
+    echo "Removed $BRIDGE_PLIST and $STUDIO_PLIST"
+}
+
+cmd_help() {
+    cat <<EOF
+Usage: ai-passport <command>
+
+Commands:
+  init              Create ~/.ai-passport/config.properties template
+  start             Start Bridge daemon + built-in Studio console (http://127.0.0.1:$STUDIO_PORT)
+  stop [--all]      Stop Bridge daemon (pass --all to also stop Studio)
+  restart           Restart Bridge daemon
+  status            Show Bridge & Studio status and recent logs
+  logs [-f]         Show last 50 bridge log lines (use -f to follow live)
+  studio            Ensure built-in Studio console is running and open in browser
+  run [args]        Run bridge.py in the foreground
+  uninstall         Stop and remove LaunchAgents
+EOF
+}
+
+case "${1:-help}" in
+    init)      cmd_init ;;
+    start)     shift; cmd_start "$@" ;;
+    stop)      shift; cmd_stop "$@" ;;
+    restart)   cmd_restart ;;
+    status)    cmd_status ;;
+    logs)      shift; cmd_logs "$@" ;;
+    studio)    shift; cmd_studio "$@" ;;
+    run)       shift; cmd_run "$@" ;;
+    uninstall) cmd_uninstall ;;
+    help|-h|--help) cmd_help ;;
+    *)
+        echo "Unknown command: $1" >&2
+        cmd_help >&2
+        exit 2
+        ;;
+esac

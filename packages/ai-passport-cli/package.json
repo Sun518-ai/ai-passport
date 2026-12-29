@@ -1,0 +1,33 @@
+{
+  "name": "@byted/ai-passport",
+  "version": "0.1.0",
+  "description": "AI Passport local CLI, Feishu/Codex bridge daemon, declarative workflow engine, and built-in Studio hardware simulator",
+  "license": "MIT",
+  "bin": {
+    "ai-passport": "bin/ai-passport"
+  },
+  "files": [
+    "bin/",
+    "bridge/",
+    "studio/",
+    "README.md"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "registry": "https://bnpm.byted.org",
+    "access": "public"
+  },
+  "keywords": [
+    "ai-passport",
+    "folotoy",
+    "esp32",
+    "feishu",
+    "codex",
+    "ble"
+  ]
+}
