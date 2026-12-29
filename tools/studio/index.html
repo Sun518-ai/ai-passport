@@ -1,0 +1,1165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Passport Studio — 硬件模拟器 &amp; 键位工作流控制台</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131823;
+      --panel-2: #192030;
+      --border: #252f44;
+      --text: #e6edf7;
+      --muted: #8b99b5;
+      --accent: #34d399;
+      --accent-dim: rgba(52, 211, 153, 0.14);
+      --blue: #60a5fa;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(circle at 18% 12%, rgba(52, 211, 153, 0.08), transparent 36%),
+        radial-gradient(circle at 82% 16%, rgba(96, 165, 250, 0.07), transparent 38%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(19, 24, 35, 0.86);
+      backdrop-filter: blur(10px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 12px var(--accent);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: 0.2px;
+    }
+    .brand span {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: var(--mono);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--accent); border-color: rgba(52, 211, 153, 0.4); }
+    .pill.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 500;
+      transition: all 0.14s ease;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: #20293d;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      color: #062117;
+      border-color: var(--accent);
+      font-weight: 650;
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+    button.danger { color: var(--rose); border-color: rgba(251, 113, 133, 0.35); }
+    button.sm { padding: 4px 8px; font-size: 11.5px; border-radius: 6px; }
+
+    main {
+      display: grid;
+      grid-template-columns: 380px minmax(360px, 1fr) minmax(360px, 1fr);
+      gap: 16px;
+      padding: 18px 20px 28px;
+      max-width: 1620px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1180px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-header h2 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 650;
+    }
+    .card-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin: -6px 0 2px;
+      line-height: 1.45;
+    }
+
+    /* Simulator */
+    .skin-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .skin-tabs button.active {
+      border-color: var(--accent);
+      background: var(--accent-dim);
+      color: var(--accent);
+    }
+    .device-stage {
+      position: relative;
+      width: 312px;
+      margin: 4px auto;
+      user-select: none;
+    }
+    .device-shell {
+      width: 100%;
+      display: block;
+      border-radius: 20px;
+      filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.55));
+      pointer-events: none;
+    }
+    .lcd-viewport {
+      position: absolute;
+      overflow: hidden;
+      background: #0a1426;
+      border-radius: 16px;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      color: #f0f6ff;
+      font-family: var(--mono);
+    }
+    .lcd-topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 8px 4px;
+      font-size: 10px;
+      color: #9bb4d8;
+      background: rgba(6, 12, 24, 0.65);
+    }
+    .lcd-body {
+      flex: 1;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      position: relative;
+      gap: 5px;
+    }
+    .lcd-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #34d399;
+      letter-spacing: 0.4px;
+      word-break: break-word;
+    }
+    .lcd-sub {
+      font-size: 10.5px;
+      color: #c8d8f0;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+    .lcd-badge-avatar {
+      width: 52px;
+      height: 52px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #2563eb, #34d399);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+      font-weight: 700;
+      color: #fff;
+      box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+    }
+    .lcd-ripple {
+      position: absolute;
+      width: 68px;
+      height: 68px;
+      border-radius: 50%;
+      border: 2px solid var(--amber);
+      animation: ripple 0.55s ease-out forwards;
+      pointer-events: none;
+    }
+    @keyframes ripple {
+      from { transform: scale(0.5); opacity: 0.95; }
+      to { transform: scale(1.7); opacity: 0; }
+    }
+    .lcd-footer {
+      padding: 4px 8px 6px;
+      font-size: 9px;
+      color: #6b81a3;
+      text-align: center;
+      background: rgba(6, 12, 24, 0.5);
+    }
+
+    /* Interactive hardware side buttons */
+    .hw-btn {
+      position: absolute;
+      right: -12px;
+      width: 24px;
+      height: 46px;
+      border-radius: 6px;
+      background: linear-gradient(180deg, #2b364f, #1c2436);
+      border: 1px solid #47587c;
+      color: #cfe0ff;
+      font-size: 9px;
+      font-weight: 700;
+      font-family: var(--mono);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      writing-mode: vertical-rl;
+      padding: 0;
+      box-shadow: 2px 3px 10px rgba(0,0,0,0.45);
+    }
+    .hw-btn:active, .hw-btn.pressed {
+      transform: translateX(-2px);
+      background: var(--accent);
+      color: #062117;
+      border-color: var(--accent);
+    }
+    .hw-btn.up { top: 21%; }
+    .hw-btn.ok { top: 34%; }
+    .hw-btn.down { top: 47%; }
+
+    .sim-controls {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .sim-console {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      max-height: 165px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #b7c7e2;
+    }
+
+    /* Keymap Matrix */
+    .key-group {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .key-group-title {
+      padding: 7px 12px;
+      background: var(--panel-2);
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--muted);
+      font-family: var(--mono);
+      border-bottom: 1px solid var(--border);
+    }
+    .slot-row {
+      display: grid;
+      grid-template-columns: 74px 1fr auto;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border-bottom: 1px solid rgba(37, 47, 68, 0.65);
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .slot-row:last-child { border-bottom: none; }
+    .slot-row:hover { background: rgba(52, 211, 153, 0.06); }
+    .slot-row.active { background: rgba(52, 211, 153, 0.12); }
+    .slot-gesture {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .slot-binding-main {
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .slot-binding-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .tag {
+      font-size: 10.5px;
+      font-family: var(--mono);
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .tag.workflow { color: var(--accent); border-color: rgba(52, 211, 153, 0.4); }
+    .tag.voice { color: var(--blue); border-color: rgba(96, 165, 250, 0.4); }
+    .tag.local { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); }
+
+    .editor-box {
+      background: var(--panel-2);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .form-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .form-row label {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    input, select, textarea {
+      width: 100%;
+      background: #0d121c;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-size: 12.5px;
+      font-family: inherit;
+    }
+    textarea { font-family: var(--mono); resize: vertical; min-height: 64px; }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    /* Workflow list */
+    .wf-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      background: rgba(25, 32, 48, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wf-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .wf-name {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .wf-desc {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .wf-detail {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #9bb4d8;
+      background: #0d121c;
+      padding: 6px 8px;
+      border-radius: 6px;
+      word-break: break-all;
+    }
+    .row-flex {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #1a2438;
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.5);
+      opacity: 0;
+      transform: translateY(8px);
+      transition: all 0.18s;
+      pointer-events: none;
+      z-index: 50;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>AI Passport Studio</h1>
+        <span>声明式 9 槽位按键配置 · 交互式硬件模拟器 · 零刷机工作流台</span>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="daemonPill" class="pill">Daemon: checking...</span>
+      <span id="blePill" class="pill">BLE: 未连接</span>
+      <button id="btnBleConnect" class="primary">连接工卡 (Web BLE)</button>
+      <button id="btnBlePushAll" disabled>下发全部键位到工卡</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- LEFT: Interactive Hardware Simulator -->
+    <section class="card">
+      <div class="card-header">
+        <h2>1. 工卡硬件模拟器</h2>
+        <div class="skin-tabs" id="skinTabs">
+          <button data-skin="default" class="sm active">透明款</button>
+          <button data-skin="eva00" class="sm">EVA-00</button>
+          <button data-skin="eva01" class="sm">EVA-01</button>
+          <button data-skin="eva02" class="sm">EVA-02</button>
+        </div>
+      </div>
+      <p class="card-sub">直接点击右侧物理键（支持单击/双击/长按）或用下方快捷手势按钮实时试跑。</p>
+
+      <div class="device-stage" id="deviceStage">
+        <img id="deviceShell" class="device-shell" src="/assets/ai-passport-front.png" alt="AI Passport" />
+        <div id="lcdViewport" class="lcd-viewport">
+          <div class="lcd-topbar">
+            <span id="lcdClock">22:55</span>
+            <span id="lcdBle">BLE READY</span>
+            <span>88%</span>
+          </div>
+          <div class="lcd-body" id="lcdBody">
+            <div class="lcd-badge-avatar">AI</div>
+            <div class="lcd-title">AI PASSPORT</div>
+            <div class="lcd-sub">Ready · Press any key</div>
+          </div>
+          <div class="lcd-footer" id="lcdFooter">UP:MUYU · OK:REC · DN:INFO</div>
+        </div>
+
+        <button class="hw-btn up" data-hw-key="up" title="上键 UP（单击/双击/长按）">UP</button>
+        <button class="hw-btn ok" data-hw-key="ok" title="确认键 OK（单击/双击/长按）">OK</button>
+        <button class="hw-btn down" data-hw-key="down" title="下键 DOWN（单击/双击/长按）">DN</button>
+      </div>
+
+      <div class="sim-controls">
+        <button class="sm" onclick="simulateSlot('up_click')">UP 单击</button>
+        <button class="sm" onclick="simulateSlot('up_double')">UP 双击</button>
+        <button class="sm" onclick="simulateSlot('up_long')">UP 长按</button>
+        <button class="sm" onclick="simulateSlot('ok_click')">OK 单击</button>
+        <button class="sm" onclick="simulateSlot('ok_double')">OK 双击</button>
+        <button class="sm" onclick="simulateSlot('ok_long')">OK 长按</button>
+        <button class="sm" onclick="simulateSlot('down_click')">DN 单击</button>
+        <button class="sm" onclick="simulateSlot('down_double')">DN 双击</button>
+        <button class="sm" onclick="simulateSlot('down_long')">DN 长按</button>
+      </div>
+
+      <div class="row-flex" style="justify-content:space-between;">
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="chkSpeak" checked style="width:auto;" /> 试跑时播放 TTS 语音
+        </label>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="chkDryRun" checked style="width:auto;" /> book_room 演练模式
+        </label>
+      </div>
+
+      <div id="simConsole" class="sim-console">[simulator] Ready. 点击工卡按键或右侧工作流「试跑」预览效果。</div>
+    </section>
+
+    <!-- CENTER: 9-Slot Declarative Keymap Editor -->
+    <section class="card">
+      <div class="card-header">
+        <h2>2. 9 槽位声明式键位绑定</h2>
+        <div class="row-flex">
+          <button class="sm" id="btnResetKeymap">恢复默认</button>
+        </div>
+      </div>
+      <p class="card-sub">点击任意槽位修改绑定。保存即写入本地配置，若已连接 Web BLE 会实时同步到工卡 NVS。</p>
+
+      <div id="keymapMatrix" style="display:flex;flex-direction:column;gap:10px;"></div>
+
+      <div id="slotEditor" class="editor-box" style="display:none;">
+        <div class="card-header">
+          <strong id="editorSlotTitle" style="font-size:13px;">编辑槽位</strong>
+          <button class="sm" onclick="closeSlotEditor()">关闭</button>
+        </div>
+        <div class="form-row">
+          <label>动作类型（kind）</label>
+          <select id="editKind" onchange="onEditKindChange()">
+            <option value="workflow">workflow — 触发声明式工作流</option>
+            <option value="voice">voice — 语音采集与路由</option>
+            <option value="local">local — 端上离线本地动作</option>
+            <option value="none">none — 禁用（无操作）</option>
+          </select>
+        </div>
+        <div class="form-row" id="editParamRow">
+          <label id="editParamLabel">参数（param）</label>
+          <select id="editParamSelect"></select>
+        </div>
+        <div class="form-row" id="editLabelRow">
+          <label>工卡屏幕等待文案（英文，≤23字符）</label>
+          <input id="editLabelInput" maxlength="23" placeholder="例如 BOOKING ROOM" />
+        </div>
+        <div class="row-flex" style="justify-content:flex-end;">
+          <button class="sm" onclick="testEditingSlot()">在模拟器试跑</button>
+          <button class="sm primary" onclick="saveEditingSlot()">保存并同步</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Declarative Workflow Registry & Live Runner -->
+    <section class="card">
+      <div class="card-header">
+        <h2>3. 声明式工作流库（热加载）</h2>
+        <button class="sm primary" onclick="toggleNewWfForm()">+ 新建工作流</button>
+      </div>
+      <p class="card-sub">对应 <code>workflows.json</code> + 私有 <code>workflows.local.json</code>，保存后守护进程立即生效，免重启免刷机。</p>
+
+      <div id="newWfForm" class="editor-box" style="display:none;">
+        <div class="card-header">
+          <strong style="font-size:13px;">新建 / 覆盖私有工作流</strong>
+          <button class="sm" onclick="toggleNewWfForm(false)">取消</button>
+        </div>
+        <div class="form-row">
+          <label>工作流 ID（小写字母/数字/下划线）</label>
+          <input id="wfName" placeholder="例如 check_weather 或 open_pr" />
+        </div>
+        <div class="form-row">
+          <label>执行器类型</label>
+          <select id="wfType" onchange="onWfTypeChange()">
+            <option value="shell">shell — 确定性零模型本地命令（秒级）</option>
+            <option value="codex">codex — 自然语言 Prompt 交给本机 Codex</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>屏幕等待文案（英文）</label>
+          <input id="wfLabel" maxlength="23" placeholder="例如 WEATHER" />
+        </div>
+        <div class="form-row">
+          <label>简介</label>
+          <input id="wfDesc" placeholder="简短说明这个工作流做什么" />
+        </div>
+        <div class="form-row" id="wfCmdRow">
+          <label>Shell 命令（可在末行输出 <code>DEVICE: 英文摘要</code>）</label>
+          <textarea id="wfCmd" placeholder="例如 date '+现在是 %H点%M分\nDEVICE: Time %H:%M'"></textarea>
+        </div>
+        <div class="form-row" id="wfPromptRow" style="display:none;">
+          <label>Codex Prompt 模板</label>
+          <textarea id="wfPrompt" placeholder="例如 查一下深圳今天下午天气，用 2 句话简洁回答。"></textarea>
+        </div>
+        <div class="row-flex" style="justify-content:flex-end;">
+          <button class="sm primary" onclick="saveNewWorkflow()">保存到 workflows.local.json</button>
+        </div>
+      </div>
+
+      <div id="workflowList" style="display:flex;flex-direction:column;gap:10px;overflow-y:auto;max-height:660px;"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const NUS_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const NUS_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+
+    const SKINS = {
+      default: { img: '/assets/ai-passport-front.png', left: '20.5%', top: '15.2%', width: '47.3%', height: '40.8%', radius: '16px' },
+      eva00:   { img: '/assets/ai-passport-front-eva-00.png', left: '22.3%', top: '16.0%', width: '45.8%', height: '45.4%', radius: '18px' },
+      eva01:   { img: '/assets/ai-passport-front-eva-01.png', left: '22.3%', top: '16.0%', width: '45.8%', height: '45.4%', radius: '18px' },
+      eva02:   { img: '/assets/ai-passport-front-eva-02.png', left: '22.3%', top: '16.0%', width: '45.8%', height: '45.4%', radius: '18px' },
+    };
+
+    const LOCAL_OPTIONS = [
+      { value: 'muyu', label: '电子木鱼 +1（离线）', defaultTitle: 'MUYU' },
+      { value: 'toggle_info', label: '切换工卡 / 状态页（离线）', defaultTitle: 'INFO' },
+      { value: 'home', label: '返回工卡首页（离线）', defaultTitle: 'HOME' },
+      { value: 'unpair', label: '蓝牙解绑确认（离线）', defaultTitle: 'UNPAIR' },
+    ];
+    const VOICE_OPTIONS = [
+      { value: 'task', label: '语音闪念 → Codex 问答', defaultTitle: 'VOICE TASK' },
+      { value: 'meeting', label: '会议录音 → 飞书妙记', defaultTitle: 'MEETING REC' },
+    ];
+
+    const GROUPS = [
+      { key: 'up', title: '上键 UP', slots: [['up_click', '单击'], ['up_double', '双击'], ['up_long', '长按']] },
+      { key: 'ok', title: '确认键 OK', slots: [['ok_click', '单击'], ['ok_double', '双击'], ['ok_long', '长按']] },
+      { key: 'down', title: '下键 DOWN', slots: [['down_click', '单击'], ['down_double', '双击'], ['down_long', '长按']] },
+    ];
+
+    let state = { keymap: {}, workflows: {}, daemon: { running: false } };
+    let editingSlotId = null;
+    let meritCount = 0;
+    let infoExpanded = false;
+    let bleDevice = null;
+    let bleRxChar = null;
+    let audioCtx = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function logConsole(line) {
+      const el = document.getElementById('simConsole');
+      const ts = new Date().toTimeString().slice(0, 8);
+      el.textContent = `[${ts}] ${line}\n` + el.textContent;
+    }
+
+    function setSkin(skinKey) {
+      const s = SKINS[skinKey] || SKINS.default;
+      document.getElementById('deviceShell').src = s.img;
+      const vp = document.getElementById('lcdViewport');
+      vp.style.left = s.left;
+      vp.style.top = s.top;
+      vp.style.width = s.width;
+      vp.style.height = s.height;
+      vp.style.borderRadius = s.radius;
+      document.querySelectorAll('#skinTabs button').forEach(b => {
+        b.classList.toggle('active', b.dataset.skin === skinKey);
+      });
+    }
+
+    function renderLcd(title, sub, mode = 'idle') {
+      const body = document.getElementById('lcdBody');
+      if (mode === 'badge') {
+        body.innerHTML = `
+          <div class="lcd-badge-avatar">AI</div>
+          <div class="lcd-title">AI PASSPORT</div>
+          <div class="lcd-sub">${sub || 'Ready · Press any key'}</div>
+        `;
+      } else if (mode === 'muyu') {
+        body.innerHTML = `
+          <div class="lcd-ripple"></div>
+          <div style="font-size:26px;">🪵</div>
+          <div class="lcd-title" style="color:var(--amber);">功德 +1</div>
+          <div class="lcd-sub">TODAY: ${meritCount}</div>
+        `;
+      } else if (mode === 'voice') {
+        body.innerHTML = `
+          <div style="font-size:22px;color:var(--rose);">● REC</div>
+          <div class="lcd-title" style="color:var(--blue);">${title}</div>
+          <div class="lcd-sub">${sub}</div>
+        `;
+      } else {
+        const color = mode === 'error' ? 'var(--rose)' : (mode === 'loading' ? 'var(--amber)' : 'var(--accent)');
+        body.innerHTML = `
+          <div class="lcd-title" style="color:${color};">${escapeHtml(title)}</div>
+          <div class="lcd-sub">${escapeHtml(sub)}</div>
+        `;
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function playMuyuSound() {
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(720, now);
+        osc.frequency.exponentialRampToValueAtTime(420, now + 0.14);
+        gain.gain.setValueAtTime(0.28, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.19);
+      } catch (_) {}
+    }
+
+    function playWavBase64(b64) {
+      if (!b64) return;
+      try {
+        const audio = new Audio('data:audio/wav;base64,' + b64);
+        audio.play().catch(() => {});
+      } catch (_) {}
+    }
+
+    function bindingDisplayName(b) {
+      if (!b || b.kind === 'none') return '禁用（无操作）';
+      if (b.kind === 'local') {
+        const hit = LOCAL_OPTIONS.find(x => x.value === b.param);
+        return hit ? hit.label : `本地：${b.param}`;
+      }
+      if (b.kind === 'voice') {
+        const hit = VOICE_OPTIONS.find(x => x.value === b.param);
+        return hit ? hit.label : `语音：${b.param}`;
+      }
+      if (b.kind === 'workflow') {
+        const wf = state.workflows[b.param];
+        return wf ? `${b.param}（${wf.description || wf.type}）` : `自定义工作流：${b.param}`;
+      }
+      return b.param;
+    }
+
+    function renderKeymap() {
+      const container = document.getElementById('keymapMatrix');
+      container.innerHTML = '';
+      for (const grp of GROUPS) {
+        const box = document.createElement('div');
+        box.className = 'key-group';
+        box.innerHTML = `<div class="key-group-title">${grp.title}</div>`;
+        for (const [slotId, gesture] of grp.slots) {
+          const b = state.keymap[slotId] || { kind: 'none', param: '', label: '' };
+          const row = document.createElement('div');
+          row.className = 'slot-row' + (editingSlotId === slotId ? ' active' : '');
+          row.onclick = () => openSlotEditor(slotId, `${grp.title} · ${gesture}`);
+          row.innerHTML = `
+            <span class="slot-gesture">${gesture}</span>
+            <div>
+              <div class="slot-binding-main">${escapeHtml(bindingDisplayName(b))}</div>
+              <div class="slot-binding-sub">${b.kind === 'none' ? '—' : `${b.param || ''}${b.label ? ' · ' + b.label : ''}`}</div>
+            </div>
+            <span class="tag ${b.kind}">${b.kind.toUpperCase()}</span>
+          `;
+          box.appendChild(row);
+        }
+        container.appendChild(box);
+      }
+    }
+
+    function renderWorkflows() {
+      const list = document.getElementById('workflowList');
+      list.innerHTML = '';
+      const entries = Object.entries(state.workflows).sort((a, b) => a[0].localeCompare(b[0]));
+      for (const [name, wf] of entries) {
+        const div = document.createElement('div');
+        div.className = 'wf-item';
+        const badgeClass = wf.type === 'codex' ? 'voice' : 'workflow';
+        const detail = wf.type === 'shell' ? wf.command : (wf.type === 'codex' ? wf.prompt : `handler: ${wf.handler || name}`);
+        div.innerHTML = `
+          <div class="wf-top">
+            <div class="row-flex">
+              <span class="wf-name">${escapeHtml(name)}</span>
+              <span class="tag ${badgeClass}">${escapeHtml(wf.type.toUpperCase())}</span>
+              ${wf.source === 'local' ? '<span class="tag local">LOCAL</span>' : ''}
+            </div>
+            <div class="row-flex">
+              <button class="sm primary" onclick="runWorkflowTest('${name}')">▶ 试跑</button>
+              ${wf.source === 'local' ? `<button class="sm danger" onclick="deleteWorkflow('${name}')">删除</button>` : ''}
+            </div>
+          </div>
+          <div class="wf-desc">${escapeHtml(wf.description || '无简介')}</div>
+          <div class="wf-detail">${escapeHtml(detail)}</div>
+        `;
+        list.appendChild(div);
+      }
+    }
+
+    function openSlotEditor(slotId, title) {
+      editingSlotId = slotId;
+      const b = state.keymap[slotId] || { kind: 'none', param: '', label: '' };
+      document.getElementById('slotEditor').style.display = 'flex';
+      document.getElementById('editorSlotTitle').textContent = `编辑槽位：${title} (${slotId})`;
+      document.getElementById('editKind').value = b.kind;
+      onEditKindChange(b.param);
+      document.getElementById('editLabelInput').value = b.label || '';
+      renderKeymap();
+    }
+
+    function closeSlotEditor() {
+      editingSlotId = null;
+      document.getElementById('slotEditor').style.display = 'none';
+      renderKeymap();
+    }
+
+    function onEditKindChange(selectedParam = null) {
+      const kind = document.getElementById('editKind').value;
+      const paramRow = document.getElementById('editParamRow');
+      const labelRow = document.getElementById('editLabelRow');
+      const sel = document.getElementById('editParamSelect');
+      sel.innerHTML = '';
+
+      if (kind === 'none') {
+        paramRow.style.display = 'none';
+        labelRow.style.display = 'none';
+        return;
+      }
+      paramRow.style.display = 'flex';
+      labelRow.style.display = 'flex';
+
+      let opts = [];
+      if (kind === 'local') opts = LOCAL_OPTIONS;
+      else if (kind === 'voice') opts = VOICE_OPTIONS;
+      else if (kind === 'workflow') {
+        opts = Object.entries(state.workflows).map(([k, v]) => ({
+          value: k,
+          label: `${k} — ${v.description || v.type}`,
+          defaultTitle: v.label || k.toUpperCase()
+        }));
+      }
+      for (const o of opts) {
+        const opt = document.createElement('option');
+        opt.value = o.value;
+        opt.textContent = o.label;
+        sel.appendChild(opt);
+      }
+      if (selectedParam && opts.some(o => o.value === selectedParam)) {
+        sel.value = selectedParam;
+      }
+      sel.onchange = () => {
+        const hit = opts.find(o => o.value === sel.value);
+        if (hit && hit.defaultTitle) {
+          document.getElementById('editLabelInput').value = hit.defaultTitle;
+        }
+      };
+      if (selectedParam === null && opts.length > 0) {
+        document.getElementById('editLabelInput').value = opts[0].defaultTitle || '';
+      }
+    }
+
+    async function saveEditingSlot() {
+      if (!editingSlotId) return;
+      const kind = document.getElementById('editKind').value;
+      const param = kind === 'none' ? '' : document.getElementById('editParamSelect').value;
+      const label = kind === 'none' ? '' : document.getElementById('editLabelInput').value.trim();
+      state.keymap[editingSlotId] = { kind, param, label };
+
+      const res = await fetch('/api/keymap', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keymap: state.keymap })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        state.keymap = data.keymap;
+        renderKeymap();
+        if (bleRxChar) {
+          await bleSendJson({ cmd: 'config/keymap', slot: editingSlotId, kind, param, label });
+          showToast(`已保存并下发 ${editingSlotId} 到工卡！`);
+        } else {
+          showToast(`已保存 ${editingSlotId}（连接 BLE 后可下发到工卡）`);
+        }
+        logConsole(`keymap[${editingSlotId}] -> ${kind}:${param || 'none'}`);
+      }
+    }
+
+    function testEditingSlot() {
+      if (editingSlotId) simulateSlot(editingSlotId);
+    }
+
+    async function simulateSlot(slotId) {
+      const b = state.keymap[slotId] || { kind: 'none', param: '', label: '' };
+      logConsole(`KEY ${slotId} -> ${b.kind}:${b.param || 'none'}`);
+      if (b.kind === 'none') {
+        renderLcd('NO ACTION', `${slotId} disabled`, 'idle');
+        return;
+      }
+      if (b.kind === 'local') {
+        if (b.param === 'muyu') {
+          meritCount += 1;
+          playMuyuSound();
+          renderLcd('', '', 'muyu');
+        } else if (b.param === 'toggle_info') {
+          infoExpanded = !infoExpanded;
+          if (infoExpanded) renderLcd('STATUS', 'BLE: READY\nBAT: 88% 4060mV\nBUF: 0%', 'idle');
+          else renderLcd('', 'Ready · Press any key', 'badge');
+        } else if (b.param === 'home') {
+          infoExpanded = false;
+          renderLcd('', 'E-Badge Home', 'badge');
+        } else if (b.param === 'unpair') {
+          renderLcd('UNPAIR?', 'OK=Confirm\nUP/DN=Cancel', 'loading');
+        }
+        return;
+      }
+      if (b.kind === 'voice') {
+        const title = b.param === 'task' ? 'VOICE TASK' : 'MEETING REC';
+        const sub = b.param === 'task' ? 'Listening -> Codex' : 'Streaming -> Feishu Minutes';
+        renderLcd(title, sub, 'voice');
+        return;
+      }
+      if (b.kind === 'workflow') {
+        await runWorkflowTest(b.param, b.label || b.param.toUpperCase());
+      }
+    }
+
+    async function runWorkflowTest(name, loadingLabel = null) {
+      const wf = state.workflows[name];
+      const title = loadingLabel || (wf && wf.label) || name.toUpperCase();
+      renderLcd(title, 'Running workflow...', 'loading');
+      logConsole(`▶ Running workflow: ${name} ...`);
+      try {
+        const res = await fetch(`/api/workflows/${encodeURIComponent(name)}/test`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tts: document.getElementById('chkSpeak').checked,
+            dry_run: document.getElementById('chkDryRun').checked
+          })
+        });
+        const data = await res.json();
+        renderLcd(
+          data.ok ? title : 'FAILED',
+          data.device_summary || (data.ok ? 'Done' : 'Error'),
+          data.ok ? 'idle' : 'error'
+        );
+        logConsole(`[${data.ok ? 'OK' : 'ERR'} ${data.elapsed_ms}ms] ${data.output}`);
+        if (data.audio_wav_b64) playWavBase64(data.audio_wav_b64);
+      } catch (err) {
+        renderLcd('ERROR', String(err), 'error');
+        logConsole(`Error: ${err}`);
+      }
+    }
+
+    function toggleNewWfForm(force = null) {
+      const el = document.getElementById('newWfForm');
+      const show = force !== null ? force : el.style.display === 'none';
+      el.style.display = show ? 'flex' : 'none';
+    }
+
+    function onWfTypeChange() {
+      const t = document.getElementById('wfType').value;
+      document.getElementById('wfCmdRow').style.display = t === 'shell' ? 'flex' : 'none';
+      document.getElementById('wfPromptRow').style.display = t === 'codex' ? 'flex' : 'none';
+    }
+
+    async function saveNewWorkflow() {
+      const name = document.getElementById('wfName').value.trim().toLowerCase();
+      const type = document.getElementById('wfType').value;
+      const label = document.getElementById('wfLabel').value.trim();
+      const description = document.getElementById('wfDesc').value.trim();
+      const command = document.getElementById('wfCmd').value.trim();
+      const prompt = document.getElementById('wfPrompt').value.trim();
+
+      const res = await fetch(`/api/workflows/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, label, description, command, prompt })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        showToast(data.error || '保存失败');
+        return;
+      }
+      state.workflows = data.workflows;
+      renderWorkflows();
+      renderKeymap();
+      toggleNewWfForm(false);
+      showToast(`已保存工作流 ${name}（已热生效）`);
+      logConsole(`Saved local workflow: ${name} (${type})`);
+    }
+
+    async function deleteWorkflow(name) {
+      const res = await fetch(`/api/workflows/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.ok) {
+        state.workflows = data.workflows;
+        renderWorkflows();
+        renderKeymap();
+        showToast(`已删除私有工作流 ${name}`);
+      }
+    }
+
+    // Physical side buttons: real click / double-click / long-press detection
+    function bindHardwareButtons() {
+      document.querySelectorAll('.hw-btn').forEach(btn => {
+        const key = btn.dataset.hwKey;
+        let downAt = 0;
+        let longTimer = null;
+        let clickTimer = null;
+        let longFired = false;
+
+        btn.addEventListener('pointerdown', e => {
+          e.preventDefault();
+          downAt = Date.now();
+          longFired = false;
+          btn.classList.add('pressed');
+          longTimer = setTimeout(() => {
+            longFired = true;
+            simulateSlot(`${key}_long`);
+          }, 550);
+        });
+
+        const release = () => {
+          btn.classList.remove('pressed');
+          if (longTimer) { clearTimeout(longTimer); longTimer = null; }
+          if (longFired || !downAt) { downAt = 0; return; }
+          downAt = 0;
+          if (clickTimer) {
+            clearTimeout(clickTimer);
+            clickTimer = null;
+            simulateSlot(`${key}_double`);
+          } else {
+            clickTimer = setTimeout(() => {
+              clickTimer = null;
+              simulateSlot(`${key}_click`);
+            }, 240);
+          }
+        };
+        btn.addEventListener('pointerup', release);
+        btn.addEventListener('pointerleave', () => {
+          if (longTimer) { clearTimeout(longTimer); longTimer = null; }
+          btn.classList.remove('pressed');
+        });
+      });
+    }
+
+    // Web Bluetooth direct push to ESP32-C3
+    async function connectWebBle() {
+      if (!navigator.bluetooth) {
+        showToast('当前浏览器不支持 Web Bluetooth，请使用 Chrome / Edge');
+        return;
+      }
+      try {
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'AI-Passport' }, { services: [NUS_SERVICE] }],
+          optionalServices: [NUS_SERVICE]
+        });
+        bleDevice.addEventListener('gattserverdisconnected', () => {
+          bleRxChar = null;
+          updateBlePill(false);
+          showToast('工卡 BLE 已断开');
+        });
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(NUS_SERVICE);
+        bleRxChar = await service.getCharacteristic(NUS_RX_CHAR);
+        updateBlePill(true, bleDevice.name || 'AI-Passport');
+        showToast(`已直连 ${bleDevice.name || 'AI-Passport'}！`);
+      } catch (err) {
+        logConsole(`BLE connect: ${err.message || err}`);
+      }
+    }
+
+    function updateBlePill(connected, name = '') {
+      const pill = document.getElementById('blePill');
+      pill.textContent = connected ? `BLE: ${name}` : 'BLE: 未连接';
+      pill.className = 'pill ' + (connected ? 'ok' : '');
+      document.getElementById('btnBlePushAll').disabled = !connected;
+      document.getElementById('lcdBle').textContent = connected ? 'BLE LINKED' : 'SIM MODE';
+    }
+
+    async function bleSendJson(obj) {
+      if (!bleRxChar) return false;
+      const bytes = new TextEncoder().encode(JSON.stringify(obj) + '\n');
+      if (bleRxChar.writeValueWithoutResponse) {
+        await bleRxChar.writeValueWithoutResponse(bytes);
+      } else {
+        await bleRxChar.writeValue(bytes);
+      }
+      return true;
+    }
+
+    async function pushAllKeymapBle() {
+      if (!bleRxChar) return;
+      let count = 0;
+      for (const [slot, b] of Object.entries(state.keymap)) {
+        await bleSendJson({ cmd: 'config/keymap', slot, kind: b.kind, param: b.param, label: b.label });
+        await new Promise(r => setTimeout(r, 50));
+        count++;
+      }
+      showToast(`已下发全部 ${count} 个键位到工卡 NVS！`);
+      logConsole(`Pushed ${count} keymap slots via Web BLE`);
+    }
+
+    async function refreshState() {
+      const res = await fetch('/api/state');
+      const data = await res.json();
+      if (data.ok) {
+        state = data;
+        const dp = document.getElementById('daemonPill');
+        dp.textContent = data.daemon.running ? `Daemon: ON (pid ${data.daemon.pid})` : 'Daemon: OFF';
+        dp.className = 'pill ' + (data.daemon.running ? 'ok' : 'warn');
+        renderKeymap();
+        renderWorkflows();
+      }
+    }
+
+    document.getElementById('skinTabs').addEventListener('click', e => {
+      if (e.target.dataset.skin) setSkin(e.target.dataset.skin);
+    });
+    document.getElementById('btnBleConnect').onclick = connectWebBle;
+    document.getElementById('btnBlePushAll').onclick = pushAllKeymapBle;
+    document.getElementById('btnResetKeymap').onclick = async () => {
+      const res = await fetch('/api/keymap/reset', { method: 'POST' });
+      const data = await res.json();
+      if (data.ok) {
+        state.keymap = data.keymap;
+        renderKeymap();
+        if (bleRxChar) await bleSendJson({ cmd: 'config/keymap', reset: true });
+        showToast('已恢复默认 9 槽位配置');
+      }
+    };
+
+    setInterval(() => {
+      const now = new Date();
+      document.getElementById('lcdClock').textContent = now.toTimeString().slice(0, 5);
+    }, 1000);
+
+    setSkin('default');
+    bindHardwareButtons();
+    refreshState();
+  </script>
+</body>
+</html>

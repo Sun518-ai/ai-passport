@@ -5,6 +5,7 @@ LABEL="com.folotoy.ai-passport-bridge"
 SELF_PATH="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
 REPO_DIR="$(cd "$(dirname "$SELF_PATH")/../.." && pwd)"
 BRIDGE_SCRIPT="$REPO_DIR/tools/feishu_codex_bridge/bridge.py"
+STUDIO_SCRIPT="$REPO_DIR/tools/studio/server.py"
 PYTHON_BIN="$(command -v python3)"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/$LABEL.plist"
@@ -124,6 +125,11 @@ cmd_run() {
         "$PYTHON_BIN" -u "$BRIDGE_SCRIPT" --workdir "$REPO_DIR" "$@"
 }
 
+cmd_studio() {
+    exec env PATH="$DAEMON_PATH" LARK_CLI_NO_PROXY=1 PYTHONUNBUFFERED=1 \
+        "$PYTHON_BIN" -u "$STUDIO_SCRIPT" "$@"
+}
+
 cmd_uninstall() {
     cmd_stop
     rm -f "$PLIST_PATH"
@@ -141,6 +147,7 @@ Commands:
   status      Show daemon state, PID, and recent logs
   logs [-f]   Show last 50 log lines (use -f to follow live)
   run [args]  Run bridge.py in the foreground (passes extra args through)
+  studio      Launch local AI Passport Studio web simulator & keymap UI
   uninstall   Stop daemon and remove LaunchAgent plist
 EOF
 }
@@ -152,6 +159,7 @@ case "${1:-help}" in
     status)    cmd_status ;;
     logs)      shift; cmd_logs "$@" ;;
     run)       shift; cmd_run "$@" ;;
+    studio)    shift; cmd_studio "$@" ;;
     uninstall) cmd_uninstall ;;
     help|-h|--help) cmd_help ;;
     *)

@@ -11,3 +11,4 @@ dependencies.lock
 *.pyc
 main/local_assets/
 tools/feishu_codex_bridge/workflows.local.json
+tools/studio/keymap.local.json
