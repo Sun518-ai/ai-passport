@@ -36,6 +36,8 @@ import bridge  # noqa: E402
 import tts_adpcm  # noqa: E402
 import workflows  # noqa: E402
 
+AI_PASSPORT_CLI = os.path.join(BRIDGE_DIR, "ai-passport")
+DAEMON_LOG_PATH = "/tmp/ai-passport-bridge.log"
 KEYMAP_LOCAL_PATH = os.path.join(STUDIO_DIR, "keymap.local.json")
 WORKFLOW_NAME_RE = re.compile(r"^[a-z0-9_-]{1,31}$")
 DEVICE_LINE_RE = re.compile(r"(?im)^\s*DEVICE\s*[:：]\s*(.+)$")
@@ -157,6 +159,36 @@ def check_daemon_status() -> dict[str, Any]:
     return {"running": True, "pid": int(pid_match.group(1)) if pid_match else None}
 
 
+def read_daemon_logs(lines: int = 40) -> str:
+    if not os.path.isfile(DAEMON_LOG_PATH):
+        return "(暂无日志)"
+    try:
+        with open(DAEMON_LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            all_lines = f.readlines()
+        return "".join(all_lines[-max(1, min(lines, 200)) :]).strip() or "(日志为空)"
+    except OSError as exc:
+        return f"(读取日志失败: {exc})"
+
+
+def run_daemon_action(action: str) -> dict[str, Any]:
+    if action not in ("start", "stop", "restart"):
+        return {"ok": False, "error": f"unsupported action: {action}", "daemon": check_daemon_status()}
+    proc = subprocess.run(
+        [AI_PASSPORT_CLI, action],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return {
+        "ok": proc.returncode == 0,
+        "output": out[-500:],
+        "daemon": check_daemon_status(),
+        "logs": read_daemon_logs(40),
+    }
+
+
 def synthesize_preview_wav_b64(text: str) -> str:
     spoken = tts_adpcm.clean_text_for_tts(text, max_chars=180)
     if not spoken:
@@ -217,6 +249,18 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "defaults": DEFAULT_KEYMAP,
                     "workflows": load_workflows_with_source(),
                     "daemon": check_daemon_status(),
+                }
+            )
+            return
+
+        if path == "/api/daemon/logs":
+            qs = urllib.parse.parse_qs(parsed.query)
+            lines = int((qs.get("lines") or ["50"])[0])
+            self._send_json(
+                {
+                    "ok": True,
+                    "daemon": check_daemon_status(),
+                    "logs": read_daemon_logs(lines),
                 }
             )
             return
@@ -303,6 +347,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             self._send_json({"ok": True, "keymap": load_keymap()})
+            return
+
+        if path in ("/api/daemon/start", "/api/daemon/stop", "/api/daemon/restart"):
+            action = path.rsplit("/", 1)[-1]
+            self._send_json(run_daemon_action(action))
             return
 
         if path.startswith("/api/workflows/") and path.endswith("/test"):

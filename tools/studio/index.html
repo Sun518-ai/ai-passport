@@ -466,11 +466,31 @@
     </div>
     <div class="header-actions">
       <span id="daemonPill" class="pill">Daemon: checking...</span>
+      <button id="btnDaemonStart" class="sm" onclick="controlDaemon('start')">启动</button>
+      <button id="btnDaemonRestart" class="sm" onclick="controlDaemon('restart')">重启</button>
+      <button id="btnDaemonStop" class="sm danger" onclick="controlDaemon('stop')">停止</button>
+      <button id="btnDaemonLogs" class="sm" onclick="toggleDaemonLogs()">日志</button>
       <span id="blePill" class="pill">BLE: 未连接</span>
       <button id="btnBleConnect" class="primary">连接工卡 (Web BLE)</button>
       <button id="btnBlePushAll" disabled>下发全部键位到工卡</button>
     </div>
   </header>
+
+  <div id="daemonLogDrawer" style="display:none;max-width:1620px;margin:12px auto 0;padding:0 20px;">
+    <div class="card" style="padding:12px 14px;">
+      <div class="card-header">
+        <div class="row-flex">
+          <h2 style="font-size:13.5px;">守护进程实时日志（/tmp/ai-passport-bridge.log）</h2>
+          <span id="daemonLogStatus" class="tag">AUTO 3s</span>
+        </div>
+        <div class="row-flex">
+          <button class="sm" onclick="refreshDaemonLogs()">刷新</button>
+          <button class="sm" onclick="toggleDaemonLogs(false)">收起</button>
+        </div>
+      </div>
+      <div id="daemonLogContent" class="sim-console" style="max-height:220px;">加载中...</div>
+    </div>
+  </div>
 
   <main>
     <!-- LEFT: Interactive Hardware Simulator -->
@@ -1123,14 +1143,69 @@
       logConsole(`Pushed ${count} keymap slots via Web BLE`);
     }
 
+    let daemonLogTimer = null;
+
+    function updateDaemonUi(daemon) {
+      const dp = document.getElementById('daemonPill');
+      const running = !!(daemon && daemon.running);
+      dp.textContent = running ? `Daemon: ON (pid ${daemon.pid})` : 'Daemon: OFF';
+      dp.className = 'pill ' + (running ? 'ok' : 'warn');
+      document.getElementById('btnDaemonStart').disabled = running;
+      document.getElementById('btnDaemonStop').disabled = !running;
+      document.getElementById('btnDaemonRestart').disabled = false;
+    }
+
+    async function controlDaemon(action) {
+      const labels = { start: '启动', stop: '停止', restart: '重启' };
+      ['btnDaemonStart', 'btnDaemonStop', 'btnDaemonRestart'].forEach(id => {
+        document.getElementById(id).disabled = true;
+      });
+      showToast(`正在${labels[action]} ai-passport 守护进程…`);
+      try {
+        const res = await fetch(`/api/daemon/${action}`, { method: 'POST' });
+        const data = await res.json();
+        updateDaemonUi(data.daemon);
+        if (data.logs) {
+          document.getElementById('daemonLogContent').textContent = data.logs;
+        }
+        showToast(data.ok ? `守护进程已${labels[action]}` : `${labels[action]}失败：${data.output || data.error || ''}`);
+        logConsole(`[daemon] ${action} -> ok=${data.ok} running=${data.daemon?.running}`);
+      } catch (err) {
+        showToast(`操作失败：${err}`);
+        await refreshState();
+      }
+    }
+
+    async function refreshDaemonLogs() {
+      try {
+        const res = await fetch('/api/daemon/logs?lines=60');
+        const data = await res.json();
+        if (data.ok) {
+          updateDaemonUi(data.daemon);
+          const box = document.getElementById('daemonLogContent');
+          box.textContent = data.logs || '(暂无日志)';
+          box.scrollTop = box.scrollHeight;
+        }
+      } catch (_) {}
+    }
+
+    function toggleDaemonLogs(force = null) {
+      const drawer = document.getElementById('daemonLogDrawer');
+      const show = force !== null ? force : drawer.style.display === 'none';
+      drawer.style.display = show ? 'block' : 'none';
+      if (daemonLogTimer) { clearInterval(daemonLogTimer); daemonLogTimer = null; }
+      if (show) {
+        refreshDaemonLogs();
+        daemonLogTimer = setInterval(refreshDaemonLogs, 3000);
+      }
+    }
+
     async function refreshState() {
       const res = await fetch('/api/state');
       const data = await res.json();
       if (data.ok) {
         state = data;
-        const dp = document.getElementById('daemonPill');
-        dp.textContent = data.daemon.running ? `Daemon: ON (pid ${data.daemon.pid})` : 'Daemon: OFF';
-        dp.className = 'pill ' + (data.daemon.running ? 'ok' : 'warn');
+        updateDaemonUi(data.daemon);
         renderKeymap();
         renderWorkflows();
       }
