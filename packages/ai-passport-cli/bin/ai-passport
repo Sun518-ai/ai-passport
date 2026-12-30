@@ -55,6 +55,13 @@ def daemon_env() -> dict[str, str]:
         "HOME", "PATH", "AI_PASSPORT_HOME", "AI_PASSPORT_CONFIG", "AI_PASSPORT_WORKDIR",
         "AI_PASSPORT_STUDIO_PORT", "LARK_CLI_NO_PROXY",
     )}
+    for key in (
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    ):
+        val = os.environ.get(key, "").strip()
+        if val and "@" not in val:
+            env[key] = val
     env["LANG"] = "en_US.UTF-8"
     return env
 

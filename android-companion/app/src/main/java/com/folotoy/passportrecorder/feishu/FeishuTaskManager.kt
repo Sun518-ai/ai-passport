@@ -227,11 +227,12 @@ class FeishuTaskManager private constructor(private val appContext: Context) {
                 showEntry(updated, if (reply.ok) VoiceTaskStatus.DONE else VoiceTaskStatus.ERROR)
                 postTaskCreatedNotification(updated)
             } catch (e: Exception) {
+                android.util.Log.w("FeishuTaskManager", "Task failed (submitted=$submitted, attempted=$attempted): ${e.javaClass.simpleName}")
                 val message = when {
                     e is BridgeFailure -> e.message.orEmpty()
-                    submitted -> "已派发，读取回复失败。请在飞书确认结果，避免重复执行"
-                    attempted -> "未能确认派发结果。请先检查网络及目标群，避免重复执行"
-                    else -> "未能准备任务，请检查录音、网络和飞书配置"
+                    submitted -> "已派发，读取回复失败（${e.javaClass.simpleName}）。请在飞书确认结果，避免重复执行"
+                    attempted -> "未能确认派发结果（${e.javaClass.simpleName}）。请先检查网络及目标群，避免重复执行"
+                    else -> "未能准备任务（${e.javaClass.simpleName}），请检查录音、网络和飞书配置"
                 }
                 RecorderBleService.pushNoteAckToDevice(
                     false, if (submitted) "REPLY ERROR" else "SEND ERROR",
@@ -263,21 +264,30 @@ class FeishuTaskManager private constructor(private val appContext: Context) {
     }
 
     private fun readPcm(recording: RecordingItem): ByteArray {
-        val input = appContext.contentResolver.openInputStream(recording.uri)
-            ?: throw BridgeFailure("无法读取录音文件")
-        return input.use {
-            // StreamingWavWriter emits a 44-byte PCM header. ASR accepts up to 60 seconds.
-            val stream = DataInputStream(it)
-            stream.readFully(ByteArray(44))
-            val pcm = ByteArray(MAX_ASR_PCM_BYTES)
-            var length = 0
-            while (length < pcm.size) {
-                val count = stream.read(pcm, length, pcm.size - length)
-                if (count <= 0) break
-                length += count
+        val input = try {
+            appContext.contentResolver.openInputStream(recording.uri)
+        } catch (e: Exception) {
+            throw BridgeFailure("无法打开录音文件（${e.javaClass.simpleName}）")
+        } ?: throw BridgeFailure("无法读取录音文件")
+        return try {
+            input.use {
+                // StreamingWavWriter emits a 44-byte PCM header. ASR accepts up to 60 seconds.
+                val stream = DataInputStream(it)
+                stream.readFully(ByteArray(44))
+                val pcm = ByteArray(MAX_ASR_PCM_BYTES)
+                var length = 0
+                while (length < pcm.size) {
+                    val count = stream.read(pcm, length, pcm.size - length)
+                    if (count <= 0) break
+                    length += count
+                }
+                if (length == 0) throw BridgeFailure("录音过短")
+                if (length == pcm.size) pcm else pcm.copyOf(length)
             }
-            if (length == 0) throw BridgeFailure("录音过短")
-            if (length == pcm.size) pcm else pcm.copyOf(length)
+        } catch (e: BridgeFailure) {
+            throw e
+        } catch (e: Exception) {
+            throw BridgeFailure("读取录音数据失败（${e.javaClass.simpleName}）")
         }
     }
 

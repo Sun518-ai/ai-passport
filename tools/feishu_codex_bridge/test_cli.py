@@ -104,7 +104,7 @@ class CliTest(unittest.TestCase):
         props = dict(line.split("=", 1) for line in original.splitlines() if line and not line.startswith("#"))
         self.assertRegex(props["bridge.pairingKey"], r"^[0-9a-f]{64}$")
         self.assertNotIn(props["bridge.pairingKey"], output)
-        self.assertEqual(props["bridge.workflows"], "today_agenda,my_tasks,daily_brief")
+        self.assertEqual(props["bridge.workflows"], "book_room,today_agenda,my_tasks,daily_brief")
         self.assertFalse(props["feishu.allowUserOpenId"])
         self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.app_home.stat().st_mode), 0o700)
