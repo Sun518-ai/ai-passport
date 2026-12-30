@@ -1,0 +1,1 @@
+../../packages/ai-passport-cli/bridge/feishu_transport.py

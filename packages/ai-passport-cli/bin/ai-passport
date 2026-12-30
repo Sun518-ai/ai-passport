@@ -1,258 +1,295 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Local AI Passport CLI for a foreground bridge and per-user macOS LaunchAgents."""
 
-BRIDGE_LABEL="com.folotoy.ai-passport-bridge"
-STUDIO_LABEL="com.folotoy.ai-passport-studio"
-SELF_PATH="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
-PKG_DIR="$(cd "$(dirname "$SELF_PATH")/.." && pwd)"
-BRIDGE_SCRIPT="$PKG_DIR/bridge/bridge.py"
-STUDIO_SCRIPT="$PKG_DIR/studio/server.py"
-PYTHON_BIN="$(command -v python3)"
-PLIST_DIR="$HOME/Library/LaunchAgents"
-BRIDGE_PLIST="$PLIST_DIR/$BRIDGE_LABEL.plist"
-STUDIO_PLIST="$PLIST_DIR/$STUDIO_LABEL.plist"
-BRIDGE_LOG="/tmp/ai-passport-bridge.log"
-STUDIO_LOG="/tmp/ai-passport-studio.log"
-STUDIO_PORT="${AI_PASSPORT_STUDIO_PORT:-8765}"
-USER_HOME_DIR="$HOME/.ai-passport"
-UID_NUM="$(id -u)"
-DAEMON_PATH="$PATH"
-WORKDIR="${AI_PASSPORT_WORKDIR:-$PWD}"
+from __future__ import annotations
 
-mkdir -p "$USER_HOME_DIR"
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import time
+from typing import Optional
 
-write_plist() {
-    local label="$1"
-    local plist="$2"
-    local log_file="$3"
-    shift 3
-    mkdir -p "$PLIST_DIR"
-    {
-        cat <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>$label</string>
-    <key>ProgramArguments</key>
-    <array>
-EOF
-        for arg in "$@"; do
-            printf '        <string>%s</string>\n' "$arg"
-        done
-        cat <<EOF
-    </array>
-    <key>WorkingDirectory</key>
-    <string>$WORKDIR</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>$DAEMON_PATH</string>
-        <key>HOME</key>
-        <string>$HOME</string>
-        <key>LANG</key>
-        <string>en_US.UTF-8</string>
-        <key>LARK_CLI_NO_PROXY</key>
-        <string>1</string>
-        <key>PYTHONUNBUFFERED</key>
-        <string>1</string>
-        <key>AI_PASSPORT_HOME</key>
-        <string>$USER_HOME_DIR</string>
-    </dict>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>$log_file</string>
-    <key>StandardErrorPath</key>
-    <string>$log_file</string>
-    <key>ProcessType</key>
-    <string>Background</string>
-</dict>
-</plist>
-EOF
-    } > "$plist"
-}
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "bridge"))
+from configure import config_template, export_phone, owned_file, private_directory, update_private_file  # noqa: E402
+from bridge_config import config_path, passport_home  # noqa: E402
 
-bootout_wait() {
-    local label="$1"
-    if launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
-        launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
-        for _ in 1 2 3 4 5 6; do
-            launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1 || break
-            sleep 0.4
-        done
-    fi
-}
+DOMAIN = f"gui/{os.getuid()}"
+PLIST_DIR = Path.home() / "Library" / "LaunchAgents"
+APP_HOME = passport_home()
+BRIDGE = ROOT / "bridge" / "bridge.py"
+STUDIO = ROOT / "studio" / "server.py"
+PYTHON = [sys.executable, "-B", "-u"]
+HELP = """ai-passport [--config FILE] [--workdir DIR] COMMAND
 
-start_studio_daemon() {
-    write_plist "$STUDIO_LABEL" "$STUDIO_PLIST" "$STUDIO_LOG" \
-        "$PYTHON_BIN" "-u" "$STUDIO_SCRIPT" "--port" "$STUDIO_PORT" "--no-open"
-    bootout_wait "$STUDIO_LABEL"
-    launchctl bootstrap "gui/$UID_NUM" "$STUDIO_PLIST"
-    launchctl kickstart -k "gui/$UID_NUM/$STUDIO_LABEL" 2>/dev/null || true
-}
+  init                 Create or complete a private config and generate a pairing key
+  pair [--output FILE] Export the three Android settings to a private phone.properties
+  doctor               Check local settings and dependencies without displaying secrets
+  self-test            Simulate the bridge offline without Feishu or Codex credentials
+  run [args]           Run the bridge in the foreground with its own flags
+  start [--no-studio]  Check settings, then start Bridge and optionally Studio on macOS
+  restart              Check settings, then reload the Bridge LaunchAgent
+  stop [--all]         Stop Bridge, optionally including Studio
+  status               Show the registered services and local paths
+  logs [-f]            Show the last 50 bridge log lines or follow the log
+  studio [--no-open]   Start the local Studio console, optionally with --foreground
+  uninstall            Stop and remove the two AI Passport LaunchAgents
 
-start_bridge_daemon() {
-    write_plist "$BRIDGE_LABEL" "$BRIDGE_PLIST" "$BRIDGE_LOG" \
-        "$PYTHON_BIN" "-u" "$BRIDGE_SCRIPT" "--workdir" "$WORKDIR"
-    bootout_wait "$BRIDGE_LABEL"
-    launchctl bootstrap "gui/$UID_NUM" "$BRIDGE_PLIST"
-    launchctl kickstart -k "gui/$UID_NUM/$BRIDGE_LABEL" 2>/dev/null || true
-}
+The default config is ~/.ai-passport/config.properties. AI_PASSPORT_HOME selects
+another private directory. --config selects a file and may follow the command.
+"""
 
-cmd_init() {
-    local cfg="$USER_HOME_DIR/config.properties"
-    if [ -f "$cfg" ]; then
-        echo "Config already exists: $cfg"
+
+def bridge_command(*flags: str) -> list[str]:
+    return [*PYTHON, str(BRIDGE), "--workdir", os.environ["AI_PASSPORT_WORKDIR"], *flags]
+
+
+def daemon_env() -> dict[str, str]:
+    # Check the same settings launchd will use. Never embed shell secrets in a plist.
+    env = {key: os.environ[key] for key in (
+        "HOME", "PATH", "AI_PASSPORT_HOME", "AI_PASSPORT_CONFIG", "AI_PASSPORT_WORKDIR",
+        "AI_PASSPORT_STUDIO_PORT", "LARK_CLI_NO_PROXY",
+    )}
+    env["LANG"] = "en_US.UTF-8"
+    return env
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    try:
+        result = subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=15)
+    except FileNotFoundError:
+        raise ValueError("LaunchAgents require macOS. Use run or studio --foreground.") from None
+    if args[0] != "print" and result.returncode:
+        raise ValueError(f"launchctl {args[0]} failed (exit {result.returncode}).")
+    return result
+
+
+def check_log(path: Path, create: bool = False) -> None:
+    info = owned_file(path)
+    if info is None:
+        if not create:
+            raise ValueError(f"No log file yet at {path}")
+        with path.open("xb"):
+            pass
+    elif info.st_mode & 0o077:
+        raise ValueError(f"Restrict access to the log with chmod 600 before use ({path})")
+
+
+class Agent:
+    def __init__(self, name: str, argv: list[str]):
+        self.name = name
+        self.argv = argv
+        self.label = f"com.folotoy.ai-passport-{name}"
+        self.target = f"{DOMAIN}/{self.label}"
+        self.plist = PLIST_DIR / (self.label + ".plist")
+        self.log = APP_HOME / (name + ".log")
+
+    def state(self) -> Optional[str]:
+        info = launchctl("print", self.target)
+        if info.returncode:
+            return None
+        path = re.search(r"^\s*path = (.+)$", info.stdout, re.M)
+        if path and Path(path[1]).resolve() != self.plist.resolve():
+            raise ValueError(f"{self.label} belongs to another LaunchAgent.")
+        state = re.search(r"^\s*state = ([\w ]+)$", info.stdout, re.M)
+        pid = re.search(r"^\s*pid = (\d+)$", info.stdout, re.M)
+        return f"{state[1] if state else 'loaded'} (pid={pid[1] if pid else 'none'})"
+
+    def validate(self, data: Optional[bytes]) -> None:
+        if data is None:
+            return
+        try:
+            existing = plistlib.loads(data)
+            args = existing["ProgramArguments"]
+            script = Path(args[args.index("-u") + 1])
+            expected = Path(self.argv[0])
+            legacy = "feishu_codex_bridge" if self.name == "bridge" else "studio"
+            valid = (existing["Label"] == self.label and script.is_absolute()
+                     and script.name == expected.name and script.parent.name in (legacy, expected.parent.name)
+                     and Path(args[0]).name.startswith("python"))
+            home = existing.get("EnvironmentVariables", {}).get("AI_PASSPORT_HOME")
+            if home and Path(home).resolve() != APP_HOME.resolve():
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, plistlib.InvalidFileException):
+            valid = False
+        if not valid:
+            raise ValueError(f"Refusing to change an unrelated LaunchAgent ({self.plist})")
+
+    def render(self, old: Optional[bytes]) -> bytes:
+        self.validate(old)
+        env = daemon_env()
+        return plistlib.dumps({
+            "Label": self.label,
+            "ProgramArguments": [*PYTHON, *self.argv],
+            "WorkingDirectory": env["AI_PASSPORT_WORKDIR"],
+            "EnvironmentVariables": env,
+            "RunAtLoad": True,
+            # Do not respawn after a normal stop or a configuration error.
+            "KeepAlive": {"Crashed": True},
+            "ThrottleInterval": 30,
+            "Umask": 0o077,
+            "StandardOutPath": str(self.log),
+            "StandardErrorPath": str(self.log),
+            "ProcessType": "Background",
+        })
+
+    def stop(self, remove: bool = False) -> None:
+        registered = self.state() is not None
+        original = owned_file(self.plist)
+        if original is not None:
+            self.validate(self.plist.read_bytes())
+        elif registered:
+            raise ValueError(f"Missing matching plist for {self.label}.")
+        if registered:
+            launchctl("bootout", self.target)
+            for _ in range(20):
+                if self.state() is None:
+                    break
+                time.sleep(0.2)
+            else:
+                raise ValueError(f"Timed out stopping {self.label}.")
+        if remove and original is not None:
+            current = owned_file(self.plist)
+            if current is not None:
+                if not os.path.samestat(current, original) or current.st_mtime_ns != original.st_mtime_ns:
+                    raise ValueError(f"LaunchAgent changed while stopping ({self.plist}).")
+                self.plist.unlink()
+        print(f"{self.name} {'removed' if remove else 'stopped'}")
+
+    def start(self, restart: bool = False) -> None:
+        state = self.state()
+        if state is not None:
+            if owned_file(self.plist) is None:
+                raise ValueError(f"Missing matching plist for {self.label}.")
+            if not restart and state.startswith("running "):
+                self.validate(self.plist.read_bytes())
+                print(f"{self.name} already running. Kept its current settings.")
+                if self.name == "bridge":
+                    print("Use ai-passport restart to apply changes.")
+                return
+        private_directory(APP_HOME)
+        check_log(self.log, create=True)
+        update_private_file(self.plist, self.render)
+        if state is not None:
+            self.stop()
+        launchctl("bootstrap", DOMAIN, str(self.plist))
+        print(f"{self.name} registered ({self.label})")
+
+
+def main() -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(prog="ai-passport", add_help=False, allow_abbrev=False)
+    parser.add_argument("--config", default=config_path())
+    parser.add_argument("--workdir", default=os.environ.get("AI_PASSPORT_WORKDIR") or Path.cwd())
+    parser.add_argument("command", nargs="?", default="help")
+    args, extra = parser.parse_known_args()
+    cmd = args.command
+    if cmd == "help" or (cmd != "run" and set(extra) & {"-h", "--help"}):
+        print(HELP)
         return 0
-    fi
-    cat > "$cfg" <<'EOF'
-# AI Passport local configuration (private, kept in ~/.ai-passport/)
-feishu.appId=<YOUR_FEISHU_APP_ID>
-feishu.appSecret=<YOUR_FEISHU_APP_SECRET>
-feishu.groupWebhook=<YOUR_FEISHU_GROUP_WEBHOOK_URL>
-feishu.paipaiP2pChatId=<YOUR_P2P_CHAT_ID>
-feishu.flashGroupChatId=<YOUR_GROUP_CHAT_ID>
-feishu.allowUserOpenId=<YOUR_USER_OPEN_ID>
-feishu.paipaiUserOpenId=<YOUR_APP_USER_OPEN_ID>
-workflow.city=<YOUR_CITY>
-workflow.building=<YOUR_OFFICE_BUILDING>
-workflow.floor=<YOUR_FLOOR>
-EOF
-    echo "Created config template: $cfg"
-    echo "Edit it with your Feishu & room settings, then run: ai-passport start"
-}
 
-cmd_start() {
-    start_bridge_daemon
-    if [ "${1:-}" != "--no-studio" ]; then
-        start_studio_daemon
-        echo "ai-passport bridge started ($BRIDGE_LABEL)"
-        echo "ai-passport studio started: http://127.0.0.1:$STUDIO_PORT"
-    else
-        echo "ai-passport bridge started ($BRIDGE_LABEL)"
-    fi
-    echo "Logs: $BRIDGE_LOG"
-}
+    config = Path(args.config).expanduser().absolute()
+    workdir = Path(args.workdir).expanduser().absolute()
+    reserved = ("bridge.log", "studio.log", "tasks.sqlite3", "workflows.local.json", "keymap.local.json")
+    if cmd in ("init", "pair", "start", "restart", "run", "studio", "logs"):
+        if config.name in reserved and config.parent.resolve() == APP_HOME.resolve():
+            raise ValueError("Choose a config file separate from AI Passport logs and local data.")
+    os.environ.update(AI_PASSPORT_HOME=str(APP_HOME), AI_PASSPORT_CONFIG=str(config),
+                      AI_PASSPORT_WORKDIR=str(workdir), LARK_CLI_NO_PROXY="1")
+    if cmd == "run":
+        # The bridge validates according to its mode, including offline diagnostics.
+        os.execv(sys.executable, bridge_command(*extra))
 
-cmd_stop() {
-    bootout_wait "$BRIDGE_LABEL"
-    pkill -f "$BRIDGE_SCRIPT" 2>/dev/null || true
-    echo "ai-passport bridge stopped."
-    if [ "${1:-}" = "--all" ]; then
-        bootout_wait "$STUDIO_LABEL"
-        pkill -f "$STUDIO_SCRIPT" 2>/dev/null || true
-        echo "ai-passport studio stopped."
-    fi
-}
+    options = argparse.ArgumentParser(prog=f"ai-passport {cmd}", allow_abbrev=False)
+    if cmd == "pair":
+        options.add_argument("--output", default=APP_HOME / "phone.properties")
+    elif cmd == "start":
+        options.add_argument("--no-studio", action="store_true")
+    elif cmd == "stop":
+        options.add_argument("--all", action="store_true")
+    elif cmd == "studio":
+        options.add_argument("--no-open", action="store_true")
+        options.add_argument("--foreground", action="store_true")
+        options.add_argument("--port", type=int)
+    elif cmd == "logs":
+        options.add_argument("-f", "--follow", action="store_true")
+    opts = options.parse_args(extra)
 
-cmd_restart() {
-    cmd_stop
-    sleep 1
-    start_bridge_daemon
-    echo "ai-passport bridge restarted ($BRIDGE_LABEL)"
-}
+    if cmd == "init":
+        changed = update_private_file(config, config_template)
+        print(f"{'Initialized' if changed else 'Kept existing configuration at'} {config}")
+        print("Fill in feishu.flashGroupChatId and feishu.groupWebhook. "
+              "Then run ai-passport doctor and ai-passport pair.")
+        return 0
+    if cmd == "pair":
+        output = Path(opts.output).expanduser().absolute()
+        if opts.output == "-" or (output.name in (*reserved, "config.properties")
+                                  and output.parent.resolve() == APP_HOME.resolve()):
+            raise ValueError("Choose a separate private file for the Android settings.")
+        export_phone(output)
+        print(f"Android settings saved privately to {output}")
+        print("Import the three lines on your phone. Delete this copy after pairing.")
+        return 0
+    if cmd in ("doctor", "self-test"):
+        os.execv(sys.executable, bridge_command("--" + cmd))
+    port = getattr(opts, "port", None)
+    if port is None and cmd in ("start", "restart", "studio"):
+        port = int(os.environ.get("AI_PASSPORT_STUDIO_PORT") or 8765)
+    elif port is None:
+        port = 8765
+    if not 1 <= port <= 65535:
+        raise ValueError("Studio port must be between 1 and 65535.")
+    os.environ["AI_PASSPORT_STUDIO_PORT"] = str(port)
+    bridge = Agent("bridge", [str(BRIDGE), "--workdir", str(workdir)])
+    studio = Agent("studio", [str(STUDIO), "--port", str(port), "--no-open"])
+    if cmd in ("start", "restart"):
+        check = subprocess.run(bridge_command("--doctor"), env=daemon_env())
+        if check.returncode:
+            return check.returncode
+        if not workdir.is_dir():
+            raise ValueError("Choose an existing --workdir directory.")
+        bridge.start(restart=cmd == "restart")
+        if cmd == "start" and not opts.no_studio:
+            studio.start()
+            print(f"Studio http://127.0.0.1:{port}")
+        print(f"Bridge log {bridge.log}")
+    elif cmd == "studio":
+        if opts.foreground:
+            private_directory(APP_HOME)
+            os.chdir(workdir)
+            flags = studio.argv if opts.no_open else studio.argv[:-1]
+            os.execv(sys.executable, [*PYTHON, *flags])
+        studio.start()
+        url = f"http://127.0.0.1:{port}"
+        print(f"Studio {url}")
+        if not opts.no_open:
+            time.sleep(0.8)
+            subprocess.run(["open", url], check=False)
+    elif cmd in ("stop", "uninstall"):
+        bridge.stop(remove=cmd == "uninstall")
+        if cmd == "uninstall" or opts.all:
+            studio.stop(remove=cmd == "uninstall")
+    elif cmd == "status":
+        for agent in (bridge, studio):
+            print(f"{agent.name} {agent.state() or 'stopped'}")
+        print(f"Config {config}\nBridge log {bridge.log}")
+    elif cmd == "logs":
+        check_log(bridge.log)
+        os.execvp("tail", ["tail", "-n", "50", *(["-f"] if opts.follow else []), str(bridge.log)])
+    else:
+        print(HELP, file=sys.stderr)
+        return 2
+    return 0
 
-cmd_status() {
-    if launchctl print "gui/$UID_NUM/$BRIDGE_LABEL" >/tmp/.ai-passport-launchctl.out 2>&1; then
-        local pid state
-        pid="$(awk '/pid =/ {print $3; exit}' /tmp/.ai-passport-launchctl.out)"
-        state="$(awk '/state =/ {print $3; exit}' /tmp/.ai-passport-launchctl.out)"
-        echo "Bridge:  ${state:-unknown} (pid=${pid:-none}) [$BRIDGE_LABEL]"
-    else
-        echo "Bridge:  stopped"
-    fi
-    if launchctl print "gui/$UID_NUM/$STUDIO_LABEL" >/tmp/.ai-passport-studio.out 2>&1; then
-        local spid sstate
-        spid="$(awk '/pid =/ {print $3; exit}' /tmp/.ai-passport-studio.out)"
-        sstate="$(awk '/state =/ {print $3; exit}' /tmp/.ai-passport-studio.out)"
-        echo "Studio:  ${sstate:-unknown} (pid=${spid:-none}) -> http://127.0.0.1:$STUDIO_PORT"
-    else
-        echo "Studio:  stopped (run 'ai-passport studio' to launch)"
-    fi
-    echo "Config:  $USER_HOME_DIR"
-    echo "Log:     $BRIDGE_LOG"
-    if [ -f "$BRIDGE_LOG" ]; then
-        echo "--- Recent bridge logs ---"
-        tail -n 6 "$BRIDGE_LOG"
-    fi
-}
 
-cmd_logs() {
-    if [ ! -f "$BRIDGE_LOG" ]; then
-        echo "No log file yet at $BRIDGE_LOG"
-        return 1
-    fi
-    if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
-        exec tail -f "$BRIDGE_LOG"
-    else
-        tail -n 50 "$BRIDGE_LOG"
-    fi
-}
-
-cmd_studio() {
-    if [ "${1:-}" = "--foreground" ]; then
-        shift
-        exec env PATH="$DAEMON_PATH" LARK_CLI_NO_PROXY=1 PYTHONUNBUFFERED=1 \
-            AI_PASSPORT_HOME="$USER_HOME_DIR" \
-            "$PYTHON_BIN" -u "$STUDIO_SCRIPT" --port "$STUDIO_PORT" "$@"
-    fi
-    if ! launchctl print "gui/$UID_NUM/$STUDIO_LABEL" >/dev/null 2>&1; then
-        start_studio_daemon
-        sleep 0.8
-    fi
-    echo "AI Passport Studio: http://127.0.0.1:$STUDIO_PORT"
-    if [ "${1:-}" != "--no-open" ]; then
-        open "http://127.0.0.1:$STUDIO_PORT" 2>/dev/null || true
-    fi
-}
-
-cmd_run() {
-    exec env PATH="$DAEMON_PATH" LARK_CLI_NO_PROXY=1 PYTHONUNBUFFERED=1 \
-        AI_PASSPORT_HOME="$USER_HOME_DIR" \
-        "$PYTHON_BIN" -u "$BRIDGE_SCRIPT" --workdir "$WORKDIR" "$@"
-}
-
-cmd_uninstall() {
-    cmd_stop --all
-    rm -f "$BRIDGE_PLIST" "$STUDIO_PLIST"
-    echo "Removed $BRIDGE_PLIST and $STUDIO_PLIST"
-}
-
-cmd_help() {
-    cat <<EOF
-Usage: ai-passport <command>
-
-Commands:
-  init              Create ~/.ai-passport/config.properties template
-  start             Start Bridge daemon + built-in Studio console (http://127.0.0.1:$STUDIO_PORT)
-  stop [--all]      Stop Bridge daemon (pass --all to also stop Studio)
-  restart           Restart Bridge daemon
-  status            Show Bridge & Studio status and recent logs
-  logs [-f]         Show last 50 bridge log lines (use -f to follow live)
-  studio            Ensure built-in Studio console is running and open in browser
-  run [args]        Run bridge.py in the foreground
-  uninstall         Stop and remove LaunchAgents
-EOF
-}
-
-case "${1:-help}" in
-    init)      cmd_init ;;
-    start)     shift; cmd_start "$@" ;;
-    stop)      shift; cmd_stop "$@" ;;
-    restart)   cmd_restart ;;
-    status)    cmd_status ;;
-    logs)      shift; cmd_logs "$@" ;;
-    studio)    shift; cmd_studio "$@" ;;
-    run)       shift; cmd_run "$@" ;;
-    uninstall) cmd_uninstall ;;
-    help|-h|--help) cmd_help ;;
-    *)
-        echo "Unknown command: $1" >&2
-        cmd_help >&2
-        exit 2
-        ;;
-esac
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"ai-passport failed. {exc}", file=sys.stderr)
+        raise SystemExit(1)

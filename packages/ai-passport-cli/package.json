@@ -1,15 +1,18 @@
 {
   "name": "@byted/ai-passport",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AI Passport local CLI, Feishu/Codex bridge daemon, declarative workflow engine, and built-in Studio hardware simulator",
   "license": "MIT",
   "bin": {
     "ai-passport": "bin/ai-passport"
   },
   "files": [
-    "bin/",
-    "bridge/",
-    "studio/",
+    "bin/ai-passport",
+    "bridge/*.py",
+    "bridge/workflows.json",
+    "studio/index.html",
+    "studio/server.py",
+    "studio/assets/*.png",
     "README.md"
   ],
   "os": [

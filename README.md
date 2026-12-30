@@ -1,5 +1,9 @@
 # FoloToy AI Passport Claude Buddy
 
+> 当前分支的 [构建入口](main/CMakeLists.txt) 运行 BLE 录音工卡。工卡的按键、Android 伴侣和电量显示见[工卡功能说明](docs/ai-passport-capabilities.md)，省电配置与测量方法见[开发记录](docs/ai-passport-dev-lessons.md#power)。下文保留 Claude Buddy 版本的说明与验收清单。
+
+**工卡派发任务**　[Android → 飞书群 Webhook → 本机 Codex 配置指南](packages/ai-passport-cli/README.md)包含手机配对、群配置、执行权限、故障排查和旧版升级。
+
 这是面向 ESP32-C3 FoloToy AI Passport 的 Claude Hardware Buddy 固件。设备使用现有
 BSP、LVGL 和 ESP-IDF 原生 API，通过加密 BLE Nordic UART Service 与 Claude
 Desktop 通信，在屏幕上显示会话状态、近期消息和工具审批请求。

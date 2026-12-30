@@ -1,16 +1,18 @@
 import json
 import unittest
+import time
+from task_protocol import Envelope, encode
 
 from bridge import (
     BRIDGE_REPLY_PREFIX,
     MessageDeduplicator,
     extract_prompt_text,
     format_feishu_reply,
-    handle_incoming_message,
     parse_feishu_event,
     parse_group_list_message,
 )
 
+TEST_KEY = "1a" * 32
 TEST_ALLOW_USER = "ou_example_user_001"
 TEST_GROUP_ID = "oc_example_group_001"
 TEST_P2P_ID = "oc_example_p2p_001"
@@ -31,7 +33,7 @@ class FeishuCodexBridgeTest(unittest.TestCase):
                 "content": "帮我看下当前分支的 git status",
             }
         )
-        msg = parse_feishu_event(ev, allowed_user_id=TEST_ALLOW_USER)
+        msg = parse_feishu_event(ev, allowed_user_id=TEST_ALLOW_USER, chat_id=TEST_GROUP_ID)
         self.assertIsNotNone(msg)
         assert msg is not None
         self.assertEqual(msg.message_id, "om_123")
@@ -40,7 +42,8 @@ class FeishuCodexBridgeTest(unittest.TestCase):
     def test_accepts_flash_note_webhook_message_in_group_poll(self) -> None:
         item = {
             "chat_id": TEST_GROUP_ID,
-            "content": "🎙️ 工牌闪念\n查一下我今天下午有哪些会议",
+            "content": encode(Envelope("task", "1a" * 16, int(time.time()), False,
+                                       "查一下我今天下午有哪些会议"), TEST_KEY),
             "deleted": False,
             "message_id": "om_webhook_1",
             "msg_type": "text",
@@ -49,11 +52,17 @@ class FeishuCodexBridgeTest(unittest.TestCase):
                 "sender_type": "app",
             },
         }
-        msg = parse_group_list_message(item, allowed_user_id=TEST_ALLOW_USER)
+        msg = parse_group_list_message(item, chat_id=TEST_GROUP_ID, pairing_key=TEST_KEY)
         self.assertIsNotNone(msg)
         assert msg is not None
         self.assertEqual(msg.prompt, "查一下我今天下午有哪些会议")
         self.assertEqual(msg.sender_type, "app")
+        item["content"] = "🎙️ 工牌闪念\n未签名任务"
+        plain_msg = parse_group_list_message(item, chat_id=TEST_GROUP_ID, pairing_key=TEST_KEY)
+        self.assertIsNotNone(plain_msg)
+        assert plain_msg is not None
+        self.assertEqual(plain_msg.prompt, "未签名任务")
+        self.assertEqual(plain_msg.kind, "task")
 
     def test_ignores_own_codex_replies_and_non_prefixed_group_chat(self) -> None:
         own_reply = {
@@ -80,9 +89,9 @@ class FeishuCodexBridgeTest(unittest.TestCase):
             "msg_type": "text",
             "sender": {"id": TEST_ALLOW_USER, "sender_type": "user"},
         }
-        self.assertIsNone(parse_group_list_message(own_reply, allowed_user_id=TEST_ALLOW_USER))
-        self.assertIsNone(parse_group_list_message(plain_chat, allowed_user_id=TEST_ALLOW_USER))
-        parsed = parse_group_list_message(prefixed_chat, allowed_user_id=TEST_ALLOW_USER)
+        self.assertIsNone(parse_group_list_message(own_reply, allowed_user_id=TEST_ALLOW_USER, chat_id=TEST_GROUP_ID))
+        self.assertIsNone(parse_group_list_message(plain_chat, allowed_user_id=TEST_ALLOW_USER, chat_id=TEST_GROUP_ID))
+        parsed = parse_group_list_message(prefixed_chat, allowed_user_id=TEST_ALLOW_USER, chat_id=TEST_GROUP_ID)
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertEqual(parsed.prompt, "帮我总结今天的代码改动")
@@ -112,8 +121,8 @@ class FeishuCodexBridgeTest(unittest.TestCase):
                 "content": "hello",
             }
         )
-        self.assertIsNone(parse_feishu_event(other_user, allowed_user_id=TEST_ALLOW_USER))
-        self.assertIsNone(parse_feishu_event(bot_msg, allowed_user_id=TEST_ALLOW_USER))
+        self.assertIsNone(parse_feishu_event(other_user, allowed_user_id=TEST_ALLOW_USER, chat_id=TEST_GROUP_ID))
+        self.assertIsNone(parse_feishu_event(bot_msg, allowed_user_id=TEST_ALLOW_USER, chat_id=TEST_GROUP_ID))
 
     def test_group_requires_codex_prefix_and_strips_mentions(self) -> None:
         self.assertIsNone(extract_prompt_text("@_user_1 今天吃啥", require_prefix=True))
@@ -126,35 +135,13 @@ class FeishuCodexBridgeTest(unittest.TestCase):
             "明天的日程有哪些",
         )
 
-    def test_dedup_and_end_to_end_handler(self) -> None:
-        item = {
-            "chat_id": "oc_chat",
-            "content": "🎙️ 工牌闪念\n检查测试状态",
-            "deleted": False,
-            "message_id": "om_dup_1",
-            "msg_type": "text",
-            "sender": {"id": TEST_WEBHOOK_APP, "sender_type": "app"},
-        }
-        msg = parse_group_list_message(item, allowed_user_id=TEST_ALLOW_USER)
-        assert msg is not None
-
-        dedup = MessageDeduplicator()
-        sent: list[tuple[str, str]] = []
-        calls: list[str] = []
-
-        def fake_codex(prompt: str) -> tuple[bool, str]:
-            calls.append(prompt)
-            return True, "全部 15/15 单元测试通过。"
-
-        def fake_send(chat_id: str, text: str) -> bool:
-            sent.append((chat_id, text))
-            return True
-
-        self.assertTrue(handle_incoming_message(msg, dedup, fake_codex, fake_send))
-        self.assertFalse(handle_incoming_message(msg, dedup, fake_codex, fake_send))
-        self.assertEqual(calls, ["检查测试状态"])
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0], ("oc_chat", f"{BRIDGE_REPLY_PREFIX}\n全部 15/15 单元测试通过。"))
+    def test_message_cache_evicts_old_entries(self) -> None:
+        cache = MessageDeduplicator(capacity=2)
+        self.assertFalse(cache.seen_or_add("first"))
+        self.assertTrue(cache.seen_or_add("first"))
+        self.assertFalse(cache.seen_or_add("second"))
+        self.assertFalse(cache.seen_or_add("third"))
+        self.assertFalse(cache.seen_or_add("first"))
 
     def test_truncates_long_reply(self) -> None:
         long_text = "A" * 4000

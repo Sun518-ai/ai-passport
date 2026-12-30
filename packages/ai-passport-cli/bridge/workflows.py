@@ -8,7 +8,7 @@ without restarting the daemon or reflashing firmware.
 Supported workflow types:
 - `builtin`: zero-LLM deterministic Python handler (`book_room`, `today_agenda`, `my_tasks`)
 - `codex`:   declarative prompt dispatched to local Codex
-- `shell`:   deterministic local shell command (`command` string or list, optional `timeout_sec`)
+- `shell`:   local Studio only (`command` string or list, optional `timeout_sec`)
 """
 
 from __future__ import annotations
@@ -18,13 +18,13 @@ import os
 import subprocess
 from typing import Any, Callable
 
-from book_room import _lark_env, run_book_room_workflow
+import bridge_config
+from book_room import run_book_room_workflow
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-USER_HOME_DIR = os.environ.get("AI_PASSPORT_HOME") or os.path.join(os.path.expanduser("~"), ".ai-passport")
-os.makedirs(USER_HOME_DIR, exist_ok=True)
+HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_WORKFLOWS_PATH = os.path.join(HERE, "workflows.json")
-LOCAL_WORKFLOWS_PATH = os.path.join(USER_HOME_DIR, "workflows.local.json")
+LOCAL_WORKFLOWS_PATH = str(bridge_config.passport_home() / "workflows.local.json")
+_REMOTE_BLOCKED = (False, "此工作流未获远程执行许可。\nDEVICE: Workflow blocked")
 
 
 def load_workflow_registry(
@@ -51,7 +51,7 @@ def load_workflow_registry(
 def _run_today_agenda() -> tuple[bool, str]:
     proc = subprocess.run(
         ["lark-cli", "calendar", "+agenda", "--as", "user"],
-        env=_lark_env(),
+        env=bridge_config.child_env(),
         capture_output=True,
         text=True,
         timeout=25,
@@ -98,8 +98,8 @@ def _run_today_agenda() -> tuple[bool, str]:
 
 def _run_my_tasks() -> tuple[bool, str]:
     proc = subprocess.run(
-        ["lark-cli", "task", "+get-my-tasks", "--as", "user"],
-        env=_lark_env(),
+        ["lark-cli", "task", "+get-my-tasks", "--as", "user", "--complete=false"],
+        env=bridge_config.child_env(),
         capture_output=True,
         text=True,
         timeout=25,
@@ -139,16 +139,36 @@ def run_declared_workflow(
     workdir: str = "",
     base_path: str = DEFAULT_WORKFLOWS_PATH,
     local_path: str = LOCAL_WORKFLOWS_PATH,
+    *,
+    remote_allow: frozenset[str] | None = None,
 ) -> tuple[bool, str]:
+    """Only a local Studio call omits remote_allow. An empty allowlist denies all."""
+    if remote_allow is not None and (
+        not isinstance(remote_allow, frozenset)
+        or not isinstance(name, str)
+        or not bridge_config.WORKFLOW.fullmatch(name)
+        or name not in remote_allow
+    ):
+        return _REMOTE_BLOCKED
     wf_name = (name or "").strip().lower()
+    # Authorize and execute the same definition, including any local override.
     registry = load_workflow_registry(base_path=base_path, local_path=local_path)
     spec = registry.get(wf_name)
     if not spec:
         return False, f"未在 workflows.json 中找到工作流：{wf_name}\nDEVICE: Unknown {wf_name[:16]}"
 
+    if remote_allow is not None and spec.get("type") not in ("builtin", "codex"):
+        return _REMOTE_BLOCKED
     wf_type = str(spec.get("type") or "").strip().lower()
     if wf_type == "builtin":
-        handler = str(spec.get("handler") or wf_name).strip().lower()
+        handler = spec.get("handler", wf_name)
+        if remote_allow is not None and (
+            not isinstance(handler, str)
+            or not bridge_config.WORKFLOW.fullmatch(handler)
+            or handler not in remote_allow
+        ):
+            return _REMOTE_BLOCKED
+        handler = str(handler or wf_name).strip().lower()
         print(f"[bridge] Executing builtin workflow: {wf_name} (zero LLM)", flush=True)
         if handler == "book_room":
             res = run_book_room_workflow(repo_root=workdir or os.getcwd())
@@ -160,6 +180,8 @@ def run_declared_workflow(
         return False, f"未知内置工作流处理器：{handler}\nDEVICE: Bad handler"
 
     if wf_type == "codex":
+        if remote_allow is not None and not isinstance(spec.get("prompt"), str):
+            return _REMOTE_BLOCKED
         prompt = str(spec.get("prompt") or "").strip()
         if not prompt:
             return False, f"工作流 {wf_name} 缺少 prompt 配置。\nDEVICE: Empty prompt"
@@ -177,7 +199,7 @@ def run_declared_workflow(
                 cmd,
                 shell=isinstance(cmd, str),
                 cwd=workdir or os.getcwd(),
-                env=_lark_env(),
+                env=bridge_config.child_env(),
                 capture_output=True,
                 text=True,
                 timeout=max(5, min(timeout_sec, 120)),

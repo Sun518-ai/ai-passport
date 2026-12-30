@@ -1,0 +1,1 @@
+../../packages/ai-passport-cli/bridge/task_protocol.py

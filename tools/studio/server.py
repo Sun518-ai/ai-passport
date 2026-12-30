@@ -33,11 +33,12 @@ if BRIDGE_DIR not in sys.path:
     sys.path.insert(0, BRIDGE_DIR)
 
 import bridge  # noqa: E402
+from bridge_config import passport_home  # noqa: E402
 import tts_adpcm  # noqa: E402
 import workflows  # noqa: E402
 
 AI_PASSPORT_CLI = os.path.join(BRIDGE_DIR, "ai-passport")
-DAEMON_LOG_PATH = "/tmp/ai-passport-bridge.log"
+DAEMON_LOG_PATH = str(passport_home() / "bridge.log")
 KEYMAP_LOCAL_PATH = os.path.join(STUDIO_DIR, "keymap.local.json")
 WORKFLOW_NAME_RE = re.compile(r"^[a-z0-9_-]{1,31}$")
 DEVICE_LINE_RE = re.compile(r"(?im)^\s*DEVICE\s*[:：]\s*(.+)$")
@@ -174,7 +175,7 @@ def run_daemon_action(action: str) -> dict[str, Any]:
     if action not in ("start", "stop", "restart"):
         return {"ok": False, "error": f"unsupported action: {action}", "daemon": check_daemon_status()}
     proc = subprocess.run(
-        [AI_PASSPORT_CLI, action],
+        [AI_PASSPORT_CLI, action] + (["--no-studio"] if action == "start" else []),
         capture_output=True,
         text=True,
         timeout=20,
@@ -356,7 +357,7 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/workflows/") and path.endswith("/test"):
             name = urllib.parse.unquote(path[len("/api/workflows/") : -len("/test")]).strip().lower()
-            with_tts = bool(body.get("tts", True))
+            with_tts = body.get("tts") is True
             dry_run = bool(body.get("dry_run", False))
             t0 = time.monotonic()
 

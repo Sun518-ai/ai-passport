@@ -15,8 +15,9 @@ import json
 import os
 import re
 import subprocess
-import sys
 from typing import Optional
+
+import bridge_config
 
 DEFAULT_CITY = ""
 DEFAULT_BUILDING = ""
@@ -26,29 +27,6 @@ DEFAULT_SUMMARY = "临时讨论"
 
 CN_TZ = timezone(timedelta(hours=8))
 ROOM_CODE_RE = re.compile(r"(F\d+-[A-Za-z0-9]+)", re.IGNORECASE)
-
-
-def _load_local_properties(repo_root: str) -> dict[str, str]:
-    home_dir = os.environ.get("AI_PASSPORT_HOME") or os.path.join(os.path.expanduser("~"), ".ai-passport")
-    candidates = [
-        os.path.join(repo_root, "android-companion", "local.properties"),
-        os.path.join(home_dir, "config.properties"),
-    ]
-    result: dict[str, str] = {}
-    for props_path in candidates:
-        if not os.path.isfile(props_path):
-            continue
-        try:
-            with open(props_path, "r", encoding="utf-8") as f:
-                for raw_line in f:
-                    line = raw_line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    result[k.strip()] = v.strip().replace("\\:", ":").replace("\\=", "=")
-        except OSError:
-            continue
-    return result
 
 
 @dataclass(frozen=True)
@@ -68,17 +46,6 @@ class BookRoomResult:
     start_iso: str = ""
     end_iso: str = ""
     event_id: str = ""
-
-
-def _lark_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["LARK_CLI_NO_PROXY"] = "1"
-    path = env.get("PATH", "")
-    for p in ("/opt/homebrew/bin", "/usr/local/bin"):
-        if p not in path:
-            path = f"{p}:{path}"
-    env["PATH"] = path
-    return env
 
 
 def compute_now_slot(
@@ -138,7 +105,7 @@ def find_available_rooms(
     ]
     if city:
         cmd.extend(["--city", city])
-    proc = subprocess.run(cmd, env=_lark_env(), capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(cmd, env=bridge_config.child_env(), capture_output=True, text=True, timeout=30, check=False)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[-200:]
         return [], f"查询会议室失败: {err}"
@@ -188,7 +155,7 @@ def create_room_booking(
     if dry_run:
         cmd.append("--dry-run")
 
-    proc = subprocess.run(cmd, env=_lark_env(), capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(cmd, env=bridge_config.child_env(), capture_output=True, text=True, timeout=30, check=False)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[-200:]
         return False, "", f"预定会议室失败: {err}"
@@ -216,15 +183,18 @@ def run_book_room_workflow(
     repo_root: str = "",
     city: str = DEFAULT_CITY,
 ) -> BookRoomResult:
-    """Executes the full deterministic workflow: find free room -> book immediately."""
-    props = _load_local_properties(repo_root or os.getcwd())
+    """Read the CLI configuration only. repo_root remains a Studio compatibility argument."""
+    try:
+        props = bridge_config.load_properties()
+    except (OSError, ValueError):
+        return BookRoomResult(False, "无法读取 AI Passport 配置，请检查配置文件。", "Bad room config")
     eff_city = city or os.environ.get("AI_PASSPORT_CITY", "").strip() or props.get("workflow.city", "")
     eff_building = building or os.environ.get("AI_PASSPORT_BUILDING", "").strip() or props.get("workflow.building", "")
     eff_floor = floor or os.environ.get("AI_PASSPORT_FLOOR", "").strip() or props.get("workflow.floor", "")
     if not eff_building or not eff_floor:
         return BookRoomResult(
             ok=False,
-            message="未配置会议室楼宇/楼层（请在 android-companion/local.properties 设置 workflow.building 与 workflow.floor）。",
+            message="请在 AI Passport 配置文件中设置 workflow.building 与 workflow.floor。",
             device_summary="Missing room config",
         )
     start_iso, end_iso, hhmm = compute_now_slot(now=now, duration_min=duration_min)
