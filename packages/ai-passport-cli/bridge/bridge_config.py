@@ -9,7 +9,7 @@ import shutil
 
 from task_protocol import is_valid_key
 
-DEFAULT_WORKFLOWS = "today_agenda,my_tasks,daily_brief"
+DEFAULT_WORKFLOWS = "book_room,today_agenda,my_tasks,daily_brief"
 CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]{1,125}")
 USER_ID = re.compile(r"ou_[A-Za-z0-9_-]+")
 WEBHOOK = re.compile(r"https://open\.(?:feishu\.cn|larksuite\.com|larkoffice\.com)/open-apis/bot/v2/hook/[A-Za-z0-9_-]{8,256}")

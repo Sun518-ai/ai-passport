@@ -135,7 +135,7 @@ class Agent:
             "Umask": 0o077,
             "StandardOutPath": str(self.log),
             "StandardErrorPath": str(self.log),
-            "ProcessType": "Background",
+            "ProcessType": "Interactive",
         })
 
     def stop(self, remove: bool = False) -> None:

@@ -42,8 +42,18 @@ def fetch_group_messages(chat_id: str, page_size: int = 50, *, since: float | No
             raise PollError("Group too busy, use a dedicated task group")
         return items
     except subprocess.CalledProcessError as exc:
-        detail = ((exc.stderr or exc.stdout or "").strip().splitlines() or [""])[-1][:160]
-        raise PollError(f"Cannot read task group ({detail or f'exit={exc.returncode}'}).") from exc
+        raw = (exc.stdout or exc.stderr or "").strip()
+        detail = f"exit={exc.returncode}"
+        try:
+            err_json = json.loads(raw)
+            err_msg = err_json.get("error", {}).get("message") or err_json.get("message")
+            if err_msg:
+                detail = str(err_msg)[:180]
+        except ValueError:
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            if lines:
+                detail = lines[-1][:180]
+        raise PollError(f"Cannot read task group ({detail}).") from exc
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise PollError(f"Cannot read task group ({type(exc).__name__}).") from exc
 
