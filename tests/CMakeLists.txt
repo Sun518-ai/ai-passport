@@ -98,3 +98,23 @@ target_include_directories(test_recorder_state PRIVATE ../main ${BUDDY_CJSON_DIR
 target_compile_options(test_recorder_state PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(test_recorder_state PRIVATE m)
 add_test(NAME recorder_state COMMAND test_recorder_state)
+
+add_executable(test_recorder_power test_recorder_power.c ../main/recorder_power.c)
+target_include_directories(test_recorder_power PRIVATE ../main)
+target_compile_options(test_recorder_power PRIVATE -Wall -Wextra -Werror)
+add_test(NAME recorder_power COMMAND test_recorder_power)
+
+add_executable(test_recorder_playback test_recorder_playback.c ../main/recorder_playback.c)
+target_include_directories(test_recorder_playback PRIVATE ../main)
+target_compile_options(test_recorder_playback PRIVATE -Wall -Wextra -Werror)
+add_test(NAME recorder_playback COMMAND test_recorder_playback)
+
+add_executable(test_bsp_audio_recovery test_bsp_audio_recovery.c)
+target_include_directories(test_bsp_audio_recovery PRIVATE audio_stubs ../components/bsp/include)
+target_compile_options(test_bsp_audio_recovery PRIVATE -Wall -Wextra -Werror)
+add_test(NAME bsp_audio_recovery COMMAND test_bsp_audio_recovery)
+
+add_executable(test_bsp_battery test_bsp_battery.c)
+target_include_directories(test_bsp_battery PRIVATE audio_stubs ../components/bsp/include)
+target_compile_options(test_bsp_battery PRIVATE -Wall -Wextra -Werror)
+add_test(NAME bsp_battery COMMAND test_bsp_battery)

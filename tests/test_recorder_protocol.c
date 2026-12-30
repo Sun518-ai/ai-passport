@@ -10,6 +10,7 @@ static void test_format_all_device_messages(void)
     char buf[RECORDER_JSON_LINE_MAX];
     size_t len = 0U;
     recorder_status_msg_t status = {
+        .battery_available = true,
         .battery = 85U,
         .battery_mv = 4020U,
         .buf_pct = 12U,
@@ -59,7 +60,23 @@ static void test_format_all_device_messages(void)
     assert(strcmp(buf,
                   "{\"cmd\":\"device/status\",\"battery\":85,\"battery_mv\":4020,"
                   "\"buf_pct\":12,\"state\":\"recording\",\"session_id\":1,"
-                  "\"elapsed_ms\":5000,\"dropped\":0}\n") == 0);
+                  "\"elapsed_ms\":5000,\"dropped\":0,\"voice_enabled\":false}\n") == 0);
+    assert(len == strlen(buf));
+
+    status.voice_enabled = true;
+    status.battery = 0U;
+    status.battery_mv = 0U;
+    assert(recorder_protocol_format_status(buf, sizeof(buf), &len, &status));
+    assert(strstr(buf, "\"battery\":0,\"battery_mv\":null,"));
+    assert(strstr(buf, "\"voice_enabled\":true}\n"));
+    status.battery_available = false;
+    assert(recorder_protocol_format_status(buf, sizeof(buf), &len, &status));
+    assert(strstr(buf, "\"battery\":null,\"battery_mv\":null,"));
+    assert(!recorder_protocol_format_status(buf, len, NULL, &status));
+    assert(buf[0] == '\0');
+    status.battery_mv = 3950U;
+    assert(recorder_protocol_format_status(buf, sizeof(buf), &len, &status));
+    assert(strstr(buf, "\"battery\":null,\"battery_mv\":3950,"));
 }
 
 static void test_format_bounds_and_fail_closed(void)
@@ -154,12 +171,48 @@ static void test_parse_malformed_and_invalid(void)
     assert(!recorder_protocol_parse_line(with_nul, sizeof(with_nul) - 1U, &msg));
 }
 
+static void test_voice_control(void)
+{
+    recorder_rx_message_t msg;
+    const char *on = "{\"cmd\":\"voice/set\",\"enabled\":true}";
+    const char *off = " {\"enabled\": false, \"cmd\":\"voice\\/set\"} \r\n";
+    const char *invalid[] = {
+        "{\"cmd\":\"voice/set\"}",
+        "{\"cmd\":\"voice/set\",\"enabled\":1}",
+        "{\"cmd\":\"voice/set\",\"enabled\":\"true\"}",
+        "{\"cmd\":\"voice/set\",\"enabled\":null}",
+        "{\"cmd\":\"voice/set\",\"enabled\":[]}",
+        "{\"cmd\":\"voice/set\",\"Enabled\":true}",
+        "{\"cmd\":\"voice/set\",\"enabled\":true,\"extra\":false}",
+        "{\"cmd\":\"voice/set\",\"enabled\":true,\"enabled\":false}",
+        "{\"cmd\":\"voice/set\",\"enabled\":false,\"en\\u0061bled\":true}",
+        "{\"cmd\":\"voice/set\",\"cmd\":\"voice/set\",\"enabled\":true}",
+        "{\"cmd\":\"cheer/trigger\",\"cmd\":\"voice/set\",\"enabled\":true}",
+        "{\"cmd\":\"voice/set\\u0000suffix\",\"enabled\":true}",
+        "{\"cmd\":\"voice/set\",\"enabled\\u0000suffix\":true}",
+        "{\"cmd\":\"voice/set\",\"enabled\\uZZZZ\":true}",
+        "{\"cmd\":\"voice/set\",\"enabled\":true}{}",
+        "{\"cmd\":\"voice/set\",\"enabled\":true}junk",
+        "{\"cmd\":\"voice/set\",\"enabled\":true",
+    };
+
+    assert(recorder_protocol_parse_line(on, strlen(on), &msg));
+    assert(msg.type == RECORDER_RX_VOICE_SET && msg.data.voice_set.enabled);
+    assert(recorder_protocol_parse_line(off, strlen(off), &msg));
+    assert(msg.type == RECORDER_RX_VOICE_SET && !msg.data.voice_set.enabled);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        assert(!recorder_protocol_parse_line(invalid[i], strlen(invalid[i]), &msg));
+        assert(msg.type == RECORDER_RX_NONE);
+    }
+}
+
 int main(void)
 {
     test_format_all_device_messages();
     test_format_bounds_and_fail_closed();
     test_parse_valid_messages();
     test_parse_malformed_and_invalid();
+    test_voice_control();
     printf("test_recorder_protocol: PASS\n");
     return 0;
 }

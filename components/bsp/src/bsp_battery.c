@@ -1,6 +1,6 @@
 // components/bsp/src/bsp_battery.c
 // 移植自 trae_card/components/platform/platform_esp32/src/battery_cw2017.c
-// (去掉了电池 profile 写入部分:开源硬件用户电池各异,用芯片自带 Li-Poly profile 更通用)
+// 不假定电芯型号，不写入或替换电池 profile。
 #include "bsp_battery.h"
 #include "bsp_i2c.h"
 #include "bsp_pins.h"
@@ -14,6 +14,7 @@ static const char *TAG = "bsp_batt";
 #define CW_REG_VCELL_H   0x02   // 14bit 电压,V(uV) = raw * 312.5
 #define CW_REG_SOC_H     0x04   // 高字节 = 整数百分比;低字节(0x05)= 1/256 %
 #define CW_REG_CONFIG    0x08   // 0xF0=睡眠 / 0x30=复位态 / 0x00=正常
+#define CW_REG_SOC_ALERT 0x0B   // bit7 表示曾写入 profile，不能据此判断电芯是否匹配
 
 static i2c_master_dev_handle_t s_dev;
 
@@ -52,18 +53,38 @@ esp_err_t bsp_battery_init(void) {
     }
     ESP_LOGI(TAG, "检测到 CW2017 VERSION=0x%02X", ver);
 
-    // 确保处于正常工作模式(非睡眠/复位态)。用芯片自带 Li-Poly profile,不写自定义 profile。
-    cw_write(CW_REG_CONFIG, 0x00);
-    vTaskDelay(pdMS_TO_TICKS(100));   // 等首次 SOC 计算完成
+    uint8_t config = 0, alert = 0;
+    if (cw_read(CW_REG_CONFIG, &config, 1) != 0 ||
+        ((config & 0xF0) != 0 && cw_write(CW_REG_CONFIG, 0x00) != 0)) {
+        ESP_LOGE(TAG, "CW2017 mode setup failed");
+        i2c_master_bus_rm_device(s_dev);
+        s_dev = NULL;
+        return ESP_FAIL;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    if (cw_read(CW_REG_SOC_ALERT, &alert, 1) == 0) {
+        ESP_LOGI(TAG, "CW2017 initial mode=0x%02X profile_update_flag=%u",
+                 config, (unsigned)(alert >> 7));
+    }
 
     return ESP_OK;
 }
 
 int bsp_battery_soc(void) {
+    static int last_invalid = -1;
     uint8_t b[2] = { 0 };
-    if (cw_read(CW_REG_SOC_H, b, 2) != 0) return -1;
+    if (cw_read(CW_REG_SOC_H, b, 2) != 0) {
+        if (last_invalid != -2) ESP_LOGW(TAG, "CW2017 SOC read failed");
+        last_invalid = -2;
+        return -1;
+    }
     int soc = b[0];                       // 高字节即整数百分比
-    if (soc > 100) return -1;             // 芯片未就绪时可能读到 0xFF
+    if (soc > 100) {                      // 芯片未就绪时可能读到 0xFF
+        if (last_invalid != soc) ESP_LOGW(TAG, "CW2017 SOC unavailable: raw=0x%02X", soc);
+        last_invalid = soc;
+        return -1;
+    }
+    last_invalid = -1;
     return soc;
 }
 

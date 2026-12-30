@@ -7,6 +7,10 @@
 #include "recorder_protocol.h"
 
 #define RECORDER_STATUS_TEXT_MAX 64U
+#define RECORDER_SCREEN_BRIGHT_PCT 60U
+#define RECORDER_SCREEN_DIM_PCT 25U
+#define RECORDER_SCREEN_RECORDING_PCT 12U
+#define RECORDER_SCREEN_DIM_AFTER_MS 10000ULL
 #define RECORDER_SCREEN_IDLE_TIMEOUT_MS 15000ULL
 
 typedef enum {
@@ -40,6 +44,7 @@ typedef enum {
     RECORDER_EVENT_RX_MUYU_WEEKLY,
     RECORDER_EVENT_RX_NOTE_ACK,
     RECORDER_EVENT_RX_KEYMAP_SET,
+    RECORDER_EVENT_RX_VOICE_SET,
     RECORDER_EVENT_OVERFLOW,
     RECORDER_EVENT_AUDIO_ERROR,
 } recorder_event_type_t;
@@ -93,6 +98,7 @@ typedef struct {
     recorder_rec_mode_t rec_mode;
     bool ble_connected;
     bool ble_secure;
+    bool voice_enabled;  /* Playback opt-in for this secure connection only. */
     bool audio_subscribed;
     bool passkey_visible;
     uint32_t passkey;
@@ -137,6 +143,7 @@ typedef struct {
     char note_title[32];
     char note_body[64];
     bool screen_awake;
+    uint8_t screen_brightness_pct;
     uint64_t screen_until_ms;
     uint16_t last_ack_session_id;
     uint32_t last_ack_rx_frames;
@@ -179,6 +186,7 @@ typedef struct {
     bool note_visible;
     bool note_ok;
     bool screen_awake;
+    uint8_t screen_brightness_pct;
     char note_title[32];
     char note_body[64];
     char last_ack_file[RECORDER_ACK_FILE_MAX];

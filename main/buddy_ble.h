@@ -120,6 +120,7 @@ esp_err_t buddy_ble_send_for_generation(const char *data, size_t length,
 esp_err_t buddy_ble_send_audio_for_generation(const uint8_t *data, size_t length,
                                               uint32_t expected_generation);
 bool buddy_ble_is_audio_subscribed(uint32_t expected_generation);
+void buddy_ble_suggest_interval(uint32_t expected_generation, bool streaming);
 bool buddy_ble_is_generation_secure(uint32_t expected_generation);
 bool buddy_ble_is_connected(void);
 bool buddy_ble_is_encrypted(void);

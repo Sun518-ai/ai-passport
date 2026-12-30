@@ -3,11 +3,17 @@
 #include "bsp_display.h"
 #include "bsp_pins.h"
 #include "esp_lvgl_port.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 static const char *TAG = "bsp_lvgl";
 
 static lv_display_t *s_disp;
+
+static uint32_t lvgl_now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 lv_display_t *bsp_lvgl_init(void) {
     if (s_disp) return s_disp;
@@ -16,7 +22,9 @@ lv_display_t *bsp_lvgl_init(void) {
         return NULL;
     }
 
-    const lvgl_port_cfg_t pc = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_port_cfg_t pc = ESP_LVGL_PORT_INIT_CONFIG();
+    // LVGL 9 直接读单调时钟，不再依赖 5 ms 周期回调。
+    pc.timer_period_ms = 1000;
     if (lvgl_port_init(&pc) != ESP_OK) {
         ESP_LOGE(TAG, "lvgl_port_init 失败");
         return NULL;
@@ -40,8 +48,27 @@ lv_display_t *bsp_lvgl_init(void) {
     s_disp = lvgl_port_add_disp(&dc);
     if (!s_disp) { ESP_LOGE(TAG, "lvgl_port_add_disp 失败"); return NULL; }
 
+    lvgl_port_lock(0);
+    lv_tick_set_cb(lvgl_now_ms);
+    lvgl_port_unlock();
     ESP_LOGI(TAG, "LVGL 就绪");
     return s_disp;
+}
+
+esp_err_t bsp_display_set_visible(bool visible) {
+    if (!s_disp) return ESP_ERR_INVALID_STATE;
+    if (!visible) bsp_display_backlight(0);
+    esp_err_t err = esp_lcd_panel_disp_on_off(bsp_display_panel(), visible);
+    if (err != ESP_OK) return err;
+    lv_timer_t *refresh = lv_display_get_refr_timer(s_disp);
+    if (visible) {
+        if (refresh) lv_timer_resume(refresh);
+        lvgl_port_task_wake(LVGL_PORT_EVENT_DISPLAY, NULL);
+    } else if (refresh) {
+        // lvgl_port_stop() 会使本版 lv_timer_handler() 每 1 ms 返回。
+        lv_timer_pause(refresh);
+    }
+    return ESP_OK;
 }
 
 bool bsp_lvgl_lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }

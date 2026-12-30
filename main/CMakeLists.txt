@@ -17,13 +17,15 @@ idf_component_register(
          "recorder_adpcm.c"
          "recorder_ring.c"
          "recorder_protocol.c"
+         "recorder_power.c"
+         "recorder_playback.c"
          "recorder_state.c"
          "recorder_ui.c"
          "${BADGE_IMAGE_SRC}"
          "${CHEER_IMAGE_SRC}"
          "cheer_audio.c"
     INCLUDE_DIRS "."
-    REQUIRES bsp bt esp_hw_support esp_timer json nvs_flash
+    REQUIRES bsp bt esp_hw_support esp_timer esp_pm json nvs_flash
 )
 
 # ESP-IDF 5.5.3 only applies WRITE_ENC to generated CCCDs. Wrap the private

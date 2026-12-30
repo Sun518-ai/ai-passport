@@ -1,5 +1,6 @@
 #include "recorder_protocol.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
@@ -199,7 +200,8 @@ bool recorder_protocol_format_stop(char *out, size_t out_size, size_t *out_len,
 bool recorder_protocol_format_status(char *out, size_t out_size, size_t *out_len,
                                      const recorder_status_msg_t *status)
 {
-    uint8_t battery;
+    char battery[5] = "null";
+    char voltage[6] = "null";
     uint8_t buf_pct;
     int written;
 
@@ -207,15 +209,21 @@ bool recorder_protocol_format_status(char *out, size_t out_size, size_t *out_len
         !recorder_state_string_valid(status->state)) {
         return false;
     }
-    battery = status->battery > 100U ? 100U : status->battery;
+    if (status->battery_available && status->battery <= 100U) {
+        (void)snprintf(battery, sizeof(battery), "%u", (unsigned)status->battery);
+    }
+    if (status->battery_mv) {
+        (void)snprintf(voltage, sizeof(voltage), "%u", (unsigned)status->battery_mv);
+    }
     buf_pct = status->buf_pct > 100U ? 100U : status->buf_pct;
     written = snprintf(
         out, out_size,
-        "{\"cmd\":\"device/status\",\"battery\":%u,\"battery_mv\":%u,\"buf_pct\":%u,"
+        "{\"cmd\":\"device/status\",\"battery\":%s,\"battery_mv\":%s,\"buf_pct\":%u,"
         "\"state\":\"%s\",\"session_id\":%u,\"elapsed_ms\":%" PRIu32
-        ",\"dropped\":%" PRIu32 "}\n",
-        (unsigned)battery, (unsigned)status->battery_mv, (unsigned)buf_pct,
-        status->state, (unsigned)status->session_id, status->elapsed_ms, status->dropped);
+        ",\"dropped\":%" PRIu32 ",\"voice_enabled\":%s}\n",
+        battery, voltage, (unsigned)buf_pct,
+        status->state, (unsigned)status->session_id, status->elapsed_ms, status->dropped,
+        status->voice_enabled ? "true" : "false");
     return recorder_finish_format(written, out, out_size, out_len);
 }
 
@@ -285,23 +293,70 @@ bool recorder_protocol_format_workflow(char *out, size_t out_size, size_t *out_l
     return recorder_finish_format(written, out, out_size, out_len);
 }
 
+/* Bound cJSON recursion and reject escapes that could truncate keys or commands. */
+static bool recorder_json_input_valid(const char *line, size_t length)
+{
+    bool quoted = false;
+    unsigned depth = 0U;
+
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)line[i];
+        if (c < 0x20U && (quoted || (c != '\t' && c != '\r' && c != '\n'))) {
+            return false;
+        }
+        if (quoted && c == '\\') {
+            if (++i >= length || (unsigned char)line[i] < 0x20U) {
+                return false;
+            }
+            if (line[i] == 'u') {
+                if (length - i < 5U || memcmp(line + i + 1U, "0000", 4U) == 0) {
+                    return false;
+                }
+                for (size_t j = 1U; j <= 4U; ++j) {
+                    if (!isxdigit((unsigned char)line[i + j])) {
+                        return false;
+                    }
+                }
+                i += 4U;
+            }
+        } else if (c == '"') {
+            quoted = !quoted;
+        } else if (!quoted && (c == '{' || c == '[')) {
+            if (++depth > 8U) {
+                return false;
+            }
+        } else if (!quoted && (c == '}' || c == ']')) {
+            if (depth == 0U) {
+                return false;
+            }
+            --depth;
+        }
+    }
+    return !quoted && depth == 0U;
+}
+
 bool recorder_protocol_parse_line(const char *line, size_t length,
                                   recorder_rx_message_t *out_msg)
 {
     cJSON *root = NULL;
+    const char *end = NULL;
     const cJSON *cmd_item;
     bool ok = false;
 
-    if (line == NULL || out_msg == NULL || length == 0U || length > RECORDER_JSON_LINE_MAX) {
+    if (out_msg == NULL) {
         return false;
     }
-    if (memchr(line, '\0', length) != NULL) {
+    memset(out_msg, 0, sizeof(*out_msg));
+    if (line == NULL || length == 0U || length > RECORDER_JSON_LINE_MAX ||
+        !recorder_json_input_valid(line, length)) {
         return false;
     }
 
-    memset(out_msg, 0, sizeof(*out_msg));
-    root = cJSON_ParseWithLength(line, length);
-    if (root == NULL || !cJSON_IsObject(root)) {
+    while (length > 0U && isspace((unsigned char)line[length - 1U])) {
+        --length;
+    }
+    root = cJSON_ParseWithLengthOpts(line, length, &end, 0);
+    if (root == NULL || end != line + length || !cJSON_IsObject(root)) {
         cJSON_Delete(root);
         return false;
     }
@@ -311,8 +366,24 @@ bool recorder_protocol_parse_line(const char *line, size_t length,
         cJSON_Delete(root);
         return false;
     }
+    /* A duplicate cmd must not dispatch another command before voice/set. */
+    for (const cJSON *item = cmd_item->next; item != NULL; item = item->next) {
+        if (strcmp(item->string, "cmd") == 0) {
+            cJSON_Delete(root);
+            return false;
+        }
+    }
 
-    if (strcmp(cmd_item->valuestring, "rec/ack") == 0) {
+    if (strcmp(cmd_item->valuestring, "voice/set") == 0) {
+        const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
+
+        /* Exactly cmd + enabled, no duplicates or extension fields. */
+        if (cJSON_GetArraySize(root) == 2 && cJSON_IsBool(enabled)) {
+            out_msg->type = RECORDER_RX_VOICE_SET;
+            out_msg->data.voice_set.enabled = cJSON_IsTrue(enabled);
+            ok = true;
+        }
+    } else if (strcmp(cmd_item->valuestring, "rec/ack") == 0) {
         const cJSON *session_item = cJSON_GetObjectItemCaseSensitive(root, "session_id");
         const cJSON *ok_item = cJSON_GetObjectItemCaseSensitive(root, "ok");
         const cJSON *rx_frames_item = cJSON_GetObjectItemCaseSensitive(root, "rx_frames");

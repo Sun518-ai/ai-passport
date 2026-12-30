@@ -5,6 +5,17 @@
 
 #include "recorder_state.h"
 
+static void assert_brightness(const recorder_state_t *state, uint8_t expected)
+{
+    recorder_ui_snapshot_t snap;
+
+    recorder_state_snapshot(state, &snap);
+    assert(state->screen_brightness_pct == expected);
+    assert(state->screen_awake == (expected > 0U));
+    assert(snap.screen_brightness_pct == expected);
+    assert(snap.screen_awake == state->screen_awake);
+}
+
 static void bring_to_ready(recorder_state_t *state, uint32_t gen)
 {
     recorder_event_t ev = {0};
@@ -234,6 +245,71 @@ static void test_muyu_up_key_trigger_and_timeout(void)
     assert(!state.muyu_visible);
 }
 
+static void set_voice(recorder_state_t *state, uint32_t generation, bool enabled, uint64_t now_ms)
+{
+    recorder_event_t ev = {
+        .type = RECORDER_EVENT_RX_VOICE_SET,
+        .connection_generation = generation,
+    };
+    recorder_action_t act;
+    const char *json = enabled ? "{\"cmd\":\"voice/set\",\"enabled\":true}"
+                               : "{\"cmd\":\"voice/set\",\"enabled\":false}";
+
+    assert(recorder_protocol_parse_line(json, strlen(json), &ev.rx));
+    recorder_state_reduce(state, &ev, now_ms, &act);
+    assert(act.type == RECORDER_ACTION_NONE);
+}
+
+static void test_voice_requires_current_secure_connection(void)
+{
+    recorder_state_t state;
+    recorder_event_t ev = {.type = RECORDER_EVENT_BLE_CONNECTED, .connection_generation = 4U};
+    recorder_action_t act;
+
+    recorder_state_init(&state);
+    assert(!state.voice_enabled);
+    set_voice(&state, 0U, true, 100ULL);
+    assert(!state.voice_enabled);
+    recorder_state_reduce(&state, &ev, 200ULL, &act);
+    set_voice(&state, 4U, true, 300ULL);
+    assert(!state.voice_enabled);
+
+    ev.type = RECORDER_EVENT_BLE_ENCRYPTION;
+    ev.secure = true;
+    recorder_state_reduce(&state, &ev, 400ULL, &act);
+    assert(!state.voice_enabled);
+    set_voice(&state, 3U, true, 500ULL);
+    assert(!state.voice_enabled);
+    set_voice(&state, 4U, true, 16000ULL);
+    assert(state.voice_enabled);
+    assert_brightness(&state, 0U);
+    set_voice(&state, 3U, false, 16100ULL);
+    assert(state.voice_enabled);
+    ev.secure = false;
+    recorder_state_reduce(&state, &ev, 16200ULL, &act);
+    assert(!state.voice_enabled);
+    ev.secure = true;
+    recorder_state_reduce(&state, &ev, 16300ULL, &act);
+    assert(!state.voice_enabled);
+    set_voice(&state, 4U, true, 16400ULL);
+    assert(state.voice_enabled);
+
+    ev.type = RECORDER_EVENT_BLE_CONNECTED;
+    ev.connection_generation = 5U;
+    recorder_state_reduce(&state, &ev, 16500ULL, &act);
+    assert(!state.voice_enabled);
+    ev.type = RECORDER_EVENT_BLE_ENCRYPTION;
+    recorder_state_reduce(&state, &ev, 16600ULL, &act);
+    set_voice(&state, 4U, true, 16700ULL);
+    assert(!state.voice_enabled);
+    set_voice(&state, 5U, true, 16800ULL);
+    assert(state.voice_enabled);
+    ev.type = RECORDER_EVENT_BLE_DISCONNECTED;
+    ev.connection_generation = 6U;
+    recorder_state_reduce(&state, &ev, 16900ULL, &act);
+    assert(!state.voice_enabled);
+}
+
 static void test_cheer_trigger_and_5s_restore(void)
 {
     recorder_state_t state;
@@ -248,6 +324,10 @@ static void test_cheer_trigger_and_5s_restore(void)
     ev.connection_generation = 7U;
     ev.rx.type = RECORDER_RX_CHEER;
     ev.rx.data.cheer.duration_ms = 5000U;
+    recorder_state_reduce(&state, &ev, 2000ULL, &act);
+    assert(act.type == RECORDER_ACTION_NONE);
+    assert(state.cheer_visible);
+    set_voice(&state, 7U, true, 9000ULL);
     recorder_state_reduce(&state, &ev, 10000ULL, &act);
     assert(act.type == RECORDER_ACTION_CHEER);
     assert(state.cheer_visible);
@@ -305,6 +385,10 @@ static void test_down_key_toggles_view_and_weekly_muyu_overlay(void)
     ev.type = RECORDER_EVENT_RX_MUYU_WEEKLY;
     ev.connection_generation = 9U;
     ev.rx = parsed;
+    recorder_state_reduce(&state, &ev, 25000ULL, &act);
+    assert(act.type == RECORDER_ACTION_NONE);
+    assert(state.weekly_visible);
+    set_voice(&state, 9U, true, 26000ULL);
     recorder_state_reduce(&state, &ev, 30000ULL, &act);
     assert(act.type == RECORDER_ACTION_MUYU_WEEKLY);
     assert(state.weekly_visible);
@@ -375,29 +459,144 @@ static void test_muyu_daily_rollover_and_sync(void)
 static void test_screen_auto_sleep_and_wake(void)
 {
     recorder_state_t state;
-    recorder_event_t ev;
+    recorder_event_t ev = {.type = RECORDER_EVENT_TICK};
     recorder_action_t act;
 
     recorder_state_init(&state);
-    assert(state.screen_awake);
+    assert_brightness(&state, 60U);
+    recorder_state_reduce(&state, &ev, 9999ULL, &act);
+    assert_brightness(&state, 60U);
+    recorder_state_reduce(&state, &ev, 10000ULL, &act);
+    assert_brightness(&state, 25U);
+    recorder_state_reduce(&state, &ev, 14999ULL, &act);
+    assert_brightness(&state, 25U);
+    recorder_state_reduce(&state, &ev, 15000ULL, &act);
+    assert_brightness(&state, 0U);
 
-    memset(&ev, 0, sizeof(ev));
-    ev.type = RECORDER_EVENT_TICK;
-    recorder_state_reduce(&state, &ev, RECORDER_SCREEN_IDLE_TIMEOUT_MS - 1ULL, &act);
-    assert(state.screen_awake);
-    recorder_state_reduce(&state, &ev, RECORDER_SCREEN_IDLE_TIMEOUT_MS, &act);
-    assert(!state.screen_awake);
-
-    memset(&ev, 0, sizeof(ev));
     ev.type = RECORDER_EVENT_KEY_CLICK;
     ev.key = RECORDER_KEY_UP;
     recorder_state_reduce(&state, &ev, 20000ULL, &act);
-    assert(state.screen_awake);
+    assert(act.type == RECORDER_ACTION_MUYU_TAP);
+    assert_brightness(&state, 60U);
 
-    memset(&ev, 0, sizeof(ev));
     ev.type = RECORDER_EVENT_TICK;
-    recorder_state_reduce(&state, &ev, 20000ULL + RECORDER_SCREEN_IDLE_TIMEOUT_MS, &act);
-    assert(!state.screen_awake);
+    recorder_state_reduce(&state, &ev, 30000ULL, &act);
+    assert_brightness(&state, 25U);
+    recorder_state_reduce(&state, &ev, 35000ULL, &act);
+    assert_brightness(&state, 0U);
+}
+
+static void test_recording_indicator_and_pause_sleep(void)
+{
+    recorder_state_t state;
+    recorder_action_t act;
+    recorder_event_t ev = {.type = RECORDER_EVENT_KEY_LONG, .key = RECORDER_KEY_OK};
+
+    recorder_state_init(&state);
+    bring_to_ready(&state, 40U);
+    recorder_state_reduce(&state, &ev, 20000ULL, &act);
+    assert(act.type == RECORDER_ACTION_START_RECORDING);
+    assert_brightness(&state, 60U);
+    ev.type = RECORDER_EVENT_TICK;
+    recorder_state_reduce(&state, &ev, 30000ULL, &act);
+    assert_brightness(&state, 25U);
+    recorder_state_reduce(&state, &ev, 35000ULL, &act);
+    assert_brightness(&state, 12U);
+    assert(state.elapsed_ms == 15000U);
+
+    ev.type = RECORDER_EVENT_KEY_CLICK;
+    ev.key = RECORDER_KEY_UP;
+    recorder_state_reduce(&state, &ev, 36000ULL, &act);
+    assert(act.type == RECORDER_ACTION_PAUSE_RECORDING);
+    assert_brightness(&state, 60U);
+    ev.type = RECORDER_EVENT_TICK;
+    recorder_state_reduce(&state, &ev, 51000ULL, &act);
+    assert_brightness(&state, 0U);
+    assert(state.elapsed_ms == 16000U);
+
+    ev.type = RECORDER_EVENT_KEY_CLICK;
+    recorder_state_reduce(&state, &ev, 52000ULL, &act);
+    assert(act.type == RECORDER_ACTION_RESUME_RECORDING);
+    assert_brightness(&state, 60U);
+    ev.type = RECORDER_EVENT_AUDIO_ERROR;
+    recorder_state_reduce(&state, &ev, 70000ULL, &act);
+    assert(act.type == RECORDER_ACTION_STOP_RECORDING);
+    assert_brightness(&state, 60U);
+}
+
+static void test_unpair_deadline(void)
+{
+    recorder_state_t state;
+    recorder_action_t act;
+    const recorder_event_t open = {.type = RECORDER_EVENT_KEY_LONG, .key = RECORDER_KEY_UP};
+    const recorder_event_t tick = {.type = RECORDER_EVENT_TICK};
+    recorder_event_t ok = {.type = RECORDER_EVENT_KEY_DOUBLE, .key = RECORDER_KEY_OK};
+
+    recorder_state_init(&state);
+    bring_to_ready(&state, 41U);
+    recorder_state_reduce(&state, &open, 20000ULL, &act);
+    assert(state.unpair_confirm_open);
+    recorder_state_reduce(&state, &ok, 34999ULL, &act);
+    assert(act.type == RECORDER_ACTION_NONE);
+    assert_brightness(&state, 60U);
+    recorder_state_reduce(&state, &tick, 35000ULL, &act);
+    assert(!state.unpair_confirm_open);
+    assert(act.type == RECORDER_ACTION_NONE);
+    assert_brightness(&state, 0U);
+
+    /* A late OK must be rejected even when no timer tick ran first. */
+    recorder_state_reduce(&state, &open, 40000ULL, &act);
+    ok.type = RECORDER_EVENT_KEY_CLICK;
+    recorder_state_reduce(&state, &ok, 55000ULL, &act);
+    assert(!state.unpair_confirm_open);
+    assert(act.type == RECORDER_ACTION_NONE);
+    assert_brightness(&state, 60U);
+
+    /* Long OK must not trigger the normal recording shortcut behind a prompt. */
+    recorder_state_reduce(&state, &open, 60000ULL, &act);
+    ok.type = RECORDER_EVENT_KEY_LONG;
+    recorder_state_reduce(&state, &ok, 61000ULL, &act);
+    assert(!state.unpair_confirm_open);
+    assert(act.type == RECORDER_ACTION_NONE);
+    assert(state.mode == RECORDER_MODE_READY);
+}
+
+static void test_pairing_and_timed_overlay_wake(void)
+{
+    recorder_state_t state;
+    recorder_action_t act;
+    recorder_event_t ev = {.type = RECORDER_EVENT_BLE_CONNECTED, .connection_generation = 42U};
+
+    recorder_state_init(&state);
+    recorder_state_reduce(&state, &ev, 20000ULL, &act);
+    assert_brightness(&state, 0U);
+    ev.type = RECORDER_EVENT_BLE_PASSKEY;
+    ev.passkey = 123456U;
+    recorder_state_reduce(&state, &ev, 21000ULL, &act);
+    assert_brightness(&state, 60U);
+    ev.type = RECORDER_EVENT_BLE_ENCRYPTION;
+    ev.secure = true;
+    recorder_state_reduce(&state, &ev, 22000ULL, &act);
+    assert_brightness(&state, 0U);
+
+    ev.type = RECORDER_EVENT_RX_NOTE_ACK;
+    ev.rx.type = RECORDER_RX_NOTE_ACK;
+    ev.rx.data.note_ack.duration_ms = 5000U;
+    recorder_state_reduce(&state, &ev, 23000ULL, &act);
+    assert(state.note_visible && act.type == RECORDER_ACTION_NONE);
+    assert_brightness(&state, 60U);
+    set_voice(&state, 42U, true, 24000ULL);
+    recorder_state_reduce(&state, &ev, 25000ULL, &act);
+    assert(state.note_visible && act.type == RECORDER_ACTION_NOTE_ACK);
+    set_voice(&state, 42U, false, 26000ULL);
+    assert(!state.voice_enabled && state.note_visible);
+    recorder_state_reduce(&state, &ev, 27000ULL, &act);
+    assert(state.note_visible && act.type == RECORDER_ACTION_NONE);
+    ev.type = RECORDER_EVENT_RX_TIME_SYNC;
+    ev.rx.type = RECORDER_RX_TIME_SYNC;
+    recorder_state_reduce(&state, &ev, 32000ULL, &act);
+    assert(!state.note_visible);
+    assert_brightness(&state, 0U);
 }
 
 static void test_up_double_click_triggers_book_room_workflow(void)
@@ -482,10 +681,14 @@ int main(void)
     test_disconnect_overflow_and_unpair();
     test_rx_ack_generation_gating();
     test_muyu_up_key_trigger_and_timeout();
+    test_voice_requires_current_secure_connection();
     test_cheer_trigger_and_5s_restore();
     test_down_key_toggles_view_and_weekly_muyu_overlay();
     test_muyu_daily_rollover_and_sync();
     test_screen_auto_sleep_and_wake();
+    test_recording_indicator_and_pause_sleep();
+    test_unpair_deadline();
+    test_pairing_and_timed_overlay_wake();
     test_up_double_click_triggers_book_room_workflow();
     test_declarative_keymap_remap_and_reset();
     printf("test_recorder_state: PASS\n");

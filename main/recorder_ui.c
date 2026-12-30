@@ -612,18 +612,23 @@ void recorder_ui_render(const recorder_ui_snapshot_t *snapshot)
         lv_obj_set_style_text_color(s_ble_label, REC_COL_BLUE, LV_PART_MAIN);
     }
 
-    /* Battery */
+    /* The CW2017 may provide a valid voltage while it has no valid SOC. */
     if (snapshot->battery_available) {
         (void)snprintf(buf, sizeof(buf), "BAT %u%%", (unsigned)snapshot->battery_percent);
-        lv_label_set_text(s_bat_label, buf);
-        lv_obj_set_style_text_color(
-            s_bat_label,
-            snapshot->battery_percent <= 20U ? REC_COL_RED : REC_COL_TEXT,
-            LV_PART_MAIN);
+    } else if (snapshot->battery_mv) {
+        unsigned centivolts = (snapshot->battery_mv + 5U) / 10U;
+        (void)snprintf(buf, sizeof(buf), "%u.%02u V", centivolts / 100U, centivolts % 100U);
     } else {
-        lv_label_set_text(s_bat_label, "BAT --%");
-        lv_obj_set_style_text_color(s_bat_label, REC_COL_DIM, LV_PART_MAIN);
+        (void)snprintf(buf, sizeof(buf), "BAT --");
     }
+    bool low = snapshot->battery_available ? snapshot->battery_percent <= 20U
+                                           : snapshot->battery_mv && snapshot->battery_mv <= 3500U;
+    lv_label_set_text(s_bat_label, buf);
+    lv_obj_set_style_text_color(s_bat_label, low ? REC_COL_RED : REC_COL_TEXT, LV_PART_MAIN);
+    lv_label_set_text(s_badge_bat_label, buf);
+    lv_obj_set_style_text_color(s_badge_bat_label,
+                                low ? REC_COL_RED : (snapshot->battery_available ? REC_COL_GREEN : REC_COL_TEXT),
+                                LV_PART_MAIN);
 
     /* Mode pill */
     switch (snapshot->mode) {
@@ -764,17 +769,6 @@ void recorder_ui_render(const recorder_ui_snapshot_t *snapshot)
                 dot_col = REC_COL_AMBER;
             }
             lv_obj_set_style_bg_color(s_badge_ble_dot, dot_col, LV_PART_MAIN);
-            if (snapshot->battery_available) {
-                (void)snprintf(buf, sizeof(buf), "BAT %u%%", (unsigned)snapshot->battery_percent);
-                lv_label_set_text(s_badge_bat_label, buf);
-                lv_obj_set_style_text_color(
-                    s_badge_bat_label,
-                    snapshot->battery_percent <= 20U ? REC_COL_RED : REC_COL_GREEN,
-                    LV_PART_MAIN);
-            } else {
-                lv_label_set_text(s_badge_bat_label, "BAT--%");
-                lv_obj_set_style_text_color(s_badge_bat_label, REC_COL_DIM, LV_PART_MAIN);
-            }
             lv_obj_set_hidden(s_badge_overlay, false);
         } else {
             lv_obj_set_hidden(s_badge_overlay, true);

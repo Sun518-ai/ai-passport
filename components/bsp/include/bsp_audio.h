@@ -16,6 +16,13 @@ esp_err_t bsp_audio_init(void);
 //   音调和速度都快一倍。故本函数在格式变化时先 close 再 open。
 esp_err_t bsp_audio_set_format(uint32_t hz, uint8_t bits, uint8_t ch);
 
+// 可重复挂起/唤醒 ES8311 和 I2S，保留共享 I2C 和 I2S 通道资源。
+// 调用方必须串行化格式、音量和电源切换，且在切换电源或格式前等待读写结束。
+// 即使挂起校验失败也停止读写，须调用 wake 成功后再使用 PCM。
+// 唤醒恢复上次格式、音量和麦克风增益，未设置过格式时默认 16 kHz/16 bit/单声道。
+esp_err_t bsp_audio_sleep(void);
+esp_err_t bsp_audio_wake(void);
+
 // 播放 / 录音。bytes 为字节数(16bit 单声道时 = 采样数 x 2)。
 esp_err_t bsp_audio_write(const void *pcm, size_t bytes);
 esp_err_t bsp_audio_read(void *pcm, size_t bytes);

@@ -6,5 +6,6 @@ idf_component_register(
          "src/bsp_audio.c"
          "src/bsp_battery.c"
     INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp_timer
     REQUIRES driver esp_driver_i2c esp_driver_i2s esp_lcd esp_lvgl_port button esp_adc esp_codec_dev
 )

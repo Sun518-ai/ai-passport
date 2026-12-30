@@ -120,6 +120,10 @@ bool buddy_ble_delete_request_resets_attempts(bool delete_bonds_pending, bool fi
 #ifndef BUDDY_BLE_HOST_TEST
 
 #define BUDDY_BLE_DEVICE_NAME_SIZE 14U
+#define BUDDY_BLE_FAST_ADV_MS 30000
+// Legacy advertising interval units are 0.625 ms.
+#define BUDDY_BLE_SLOW_ADV_MIN 800U
+#define BUDDY_BLE_SLOW_ADV_MAX 1200U
 
 typedef struct {
     SemaphoreHandle_t mutex;
@@ -147,6 +151,7 @@ typedef struct {
     bool delete_final_reported;
     uint8_t delete_attempts;
     uint8_t adv_retry_attempts;
+    bool slow_advertising;
     int delete_bonds_result;
     int termination_failure_reason;
     ble_addr_t delete_peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS) * 2U];
@@ -613,12 +618,19 @@ static int buddy_reconcile_advertising(void)
         buddy_schedule_adv_work();
         return 0;
     }
-    rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &parameters, buddy_gap_event,
-                           NULL);
+    int32_t duration = BUDDY_BLE_FAST_ADV_MS;
+    if (s_ble.slow_advertising) {
+        duration = BLE_HS_FOREVER;
+        parameters.itvl_min = BUDDY_BLE_SLOW_ADV_MIN;
+        parameters.itvl_max = BUDDY_BLE_SLOW_ADV_MAX;
+    }
+    rc = ble_gap_adv_start(s_own_addr_type, NULL, duration, &parameters, buddy_gap_event, NULL);
     xSemaphoreGive(s_ble.mutex);
     if (rc != 0) {
         buddy_schedule_adv_retry(rc);
     } else {
+        ESP_LOGI(s_tag, "BLE advertising started (%s)",
+                 duration == BLE_HS_FOREVER ? "slow" : "fast");
         ble_npl_callout_stop(&s_adv_retry_callout);
         xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
         s_ble.adv_retry_attempts = 0;
@@ -1061,6 +1073,8 @@ static void buddy_on_disconnect(uint16_t conn_handle, int reason)
     xSemaphoreGive(s_ble.mutex);
 
     if (emit_disconnect) {
+        // Preserve the NimBLE reason (including the HCI error base) without a peer identifier.
+        ESP_LOGI(s_tag, "BLE disconnected reason=0x%X", (unsigned)reason);
         buddy_emit(&event);
     }
     if (delete_bonds) {
@@ -1102,6 +1116,7 @@ static int buddy_gap_event(struct ble_gap_event *event, void *context)
             return rc;
         }
         s_ble.conn_handle = event->connect.conn_handle;
+        s_ble.slow_advertising = false;
         ++s_ble.advertising_epoch;
         ++s_ble.connection_generation;
         connection_generation = s_ble.connection_generation;
@@ -1165,7 +1180,24 @@ static int buddy_gap_event(struct ble_gap_event *event, void *context)
         return 0;
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
+        if (event->adv_complete.reason == BLE_HS_ETIMEOUT) {
+            xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
+            if (s_ble.conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                s_ble.slow_advertising = true;
+            }
+            xSemaphoreGive(s_ble.mutex);
+        }
         return buddy_reconcile_advertising();
+
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        struct ble_gap_conn_desc desc;
+        if (!event->conn_update.status &&
+            ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0) {
+            ESP_LOGI(s_tag, "BLE interval=%u us latency=%u",
+                     (unsigned)desc.conn_itvl * 1250U, (unsigned)desc.conn_latency);
+        }
+        return 0;
+    }
 
     case BLE_GAP_EVENT_ENC_CHANGE: {
         struct ble_gap_conn_desc description = {0};
@@ -1568,6 +1600,7 @@ esp_err_t buddy_ble_start(void)
         return ESP_ERR_INVALID_STATE;
     }
     s_ble.start_requested = true;
+    s_ble.slow_advertising = false;
     ++s_ble.advertising_epoch;
     launch_host = !s_ble.host_running;
     if (launch_host) {
@@ -1751,6 +1784,42 @@ esp_err_t buddy_ble_send_audio_for_generation(const uint8_t *data, size_t length
     rc = ble_gatts_notify_custom(conn_handle, s_audio_tx_value_handle, mbuf);
     xSemaphoreGive(s_ble.mutex);
     return rc == 0 ? ESP_OK : buddy_ble_error(rc);
+}
+
+void buddy_ble_suggest_interval(uint32_t expected_generation, bool streaming)
+{
+    if (!s_ble.initialized) {
+        return;
+    }
+    struct ble_gap_conn_desc desc;
+    xSemaphoreTake(s_ble.mutex, portMAX_DELAY);
+    uint16_t handle = s_ble.conn_handle;
+    bool allowed = !s_ble.delete_bonds_pending && buddy_ble_tx_generation_matches(
+        buddy_ble_transport_available(s_ble.start_requested, s_ble.stop_pending),
+        s_ble.secure, s_ble.notify_subscribed, handle != BLE_HS_CONN_HANDLE_NONE,
+        expected_generation, s_ble.connection_generation, s_ble.subscription_generation);
+    if (!allowed || ble_gap_conn_find(handle, &desc) != 0) {
+        xSemaphoreGive(s_ble.mutex);
+        return;
+    }
+    // 1.25 ms units. Leave a balanced phone alone. With 2 skipped events the
+    // worst nominal idle gap is 120 ms, below the speaker prebuffer window.
+    bool needed = streaming ? desc.conn_itvl > 20 || desc.conn_latency != 0
+                            : desc.conn_itvl < 24 && desc.conn_latency == 0;
+    int rc = 0;
+    if (needed) {
+        const struct ble_gap_upd_params params = {
+            .itvl_min = streaming ? 12 : 24,
+            .itvl_max = streaming ? 16 : 32,
+            .latency = streaming ? 0 : 2,
+            .supervision_timeout = 400,
+        };
+        rc = ble_gap_update_params(handle, &params);
+    }
+    xSemaphoreGive(s_ble.mutex);
+    if (rc && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(s_tag, "BLE interval request declined: %d", rc);
+    }
 }
 
 bool buddy_ble_is_audio_subscribed(uint32_t expected_generation)

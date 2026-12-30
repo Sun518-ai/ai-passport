@@ -103,18 +103,39 @@ static void recorder_rollover_muyu_day(recorder_state_t *state, uint64_t now_ms)
     state->muyu_day_id = day_id;
 }
 
-static void recorder_refresh_screen_awake(recorder_state_t *state, uint64_t now_ms)
+static void recorder_expire_overlays(recorder_state_t *state, uint64_t now_ms)
 {
-    bool force_on = state->mode == RECORDER_MODE_RECORDING ||
-                    state->mode == RECORDER_MODE_PAUSED ||
-                    state->passkey_visible ||
-                    state->unpair_confirm_open ||
-                    state->muyu_visible ||
-                    state->cheer_visible ||
-                    state->weekly_visible ||
-                    state->note_visible;
+    if (now_ms >= state->muyu_until_ms) {
+        state->muyu_visible = false;
+    }
+    if (now_ms >= state->cheer_until_ms) {
+        state->cheer_visible = false;
+    }
+    if (now_ms >= state->weekly_until_ms) {
+        state->weekly_visible = false;
+    }
+    if (now_ms >= state->note_until_ms) {
+        state->note_visible = false;
+    }
+}
 
-    state->screen_awake = force_on || (now_ms < state->screen_until_ms);
+static void recorder_refresh_screen(recorder_state_t *state, uint64_t now_ms)
+{
+    uint64_t remaining_ms = state->screen_until_ms > now_ms ? state->screen_until_ms - now_ms : 0ULL;
+
+    if (state->passkey_visible || state->unpair_confirm_open || state->muyu_visible ||
+        state->cheer_visible || state->weekly_visible || state->note_visible ||
+        remaining_ms > RECORDER_SCREEN_IDLE_TIMEOUT_MS - RECORDER_SCREEN_DIM_AFTER_MS) {
+        state->screen_brightness_pct = RECORDER_SCREEN_BRIGHT_PCT;
+    } else if (remaining_ms > 0U) {
+        state->screen_brightness_pct = RECORDER_SCREEN_DIM_PCT;
+    } else if (state->mode == RECORDER_MODE_RECORDING) {
+        /* Keep a visible recording indicator until capture stops or pauses. */
+        state->screen_brightness_pct = RECORDER_SCREEN_RECORDING_PCT;
+    } else {
+        state->screen_brightness_pct = 0U;
+    }
+    state->screen_awake = state->screen_brightness_pct > 0U;
 }
 
 static void recorder_set_binding(recorder_slot_binding_t *slot, recorder_bind_kind_t kind,
@@ -213,9 +234,8 @@ static void recorder_dispatch_slot_binding(recorder_state_t *state,
             state->info_expanded = false;
         } else if (strcmp(binding->param, "unpair") == 0) {
             if (state->mode != RECORDER_MODE_RECORDING && state->mode != RECORDER_MODE_PAUSED) {
-                state->unpair_confirm_open = !state->unpair_confirm_open;
-                recorder_copy_str(state->status_text, sizeof(state->status_text),
-                                  state->unpair_confirm_open ? "Confirm unpair?" : "Cancelled");
+                state->unpair_confirm_open = true;
+                recorder_copy_str(state->status_text, sizeof(state->status_text), "Confirm unpair?");
             }
         }
         break;
@@ -280,8 +300,8 @@ void recorder_state_init(recorder_state_t *state)
     }
     memset(state, 0, sizeof(*state));
     state->mode = RECORDER_MODE_OFFLINE;
-    state->screen_awake = true;
     state->screen_until_ms = RECORDER_SCREEN_IDLE_TIMEOUT_MS;
+    recorder_refresh_screen(state, 0ULL);
     recorder_copy_str(state->status_text, sizeof(state->status_text), "Waiting for BLE");
     recorder_keymap_init_defaults(state->keymap);
 }
@@ -334,28 +354,27 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         return;
     }
 
+    /* Check the original confirmation deadline before a key can refresh it. */
+    bool unpair_expired = state->unpair_confirm_open && now_ms >= state->screen_until_ms;
+    bool had_session = state->mode == RECORDER_MODE_RECORDING ||
+                       state->mode == RECORDER_MODE_PAUSED;
+    if (unpair_expired) {
+        state->unpair_confirm_open = false;
+        recorder_copy_str(state->status_text, sizeof(state->status_text), "Unpair cancelled");
+    }
+    recorder_expire_overlays(state, now_ms);
+
     switch (event->type) {
     case RECORDER_EVENT_TICK:
         if (state->mode == RECORDER_MODE_RECORDING) {
             state->elapsed_ms = recorder_compute_elapsed_ms(state, now_ms);
-        }
-        if (state->muyu_visible && now_ms >= state->muyu_until_ms) {
-            state->muyu_visible = false;
-        }
-        if (state->cheer_visible && now_ms >= state->cheer_until_ms) {
-            state->cheer_visible = false;
-        }
-        if (state->weekly_visible && now_ms >= state->weekly_until_ms) {
-            state->weekly_visible = false;
-        }
-        if (state->note_visible && now_ms >= state->note_until_ms) {
-            state->note_visible = false;
         }
         break;
 
     case RECORDER_EVENT_BLE_CONNECTED:
         state->ble_connected = true;
         state->ble_secure = false;
+        state->voice_enabled = false;
         state->audio_subscribed = false;
         state->passkey_visible = false;
         state->unpair_confirm_open = false;
@@ -369,6 +388,8 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
             event->connection_generation != state->connection_generation) {
             break;
         }
+        state->ble_secure = false;
+        state->voice_enabled = false;
         state->passkey_visible = true;
         state->passkey = event->passkey;
         state->unpair_confirm_open = false;
@@ -390,6 +411,7 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
                                   "Ready to record");
             }
         } else {
+            state->voice_enabled = false;
             if ((state->mode == RECORDER_MODE_RECORDING ||
                  state->mode == RECORDER_MODE_PAUSED) &&
                 out_action != NULL) {
@@ -413,6 +435,7 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         }
         state->ble_connected = false;
         state->ble_secure = false;
+        state->voice_enabled = false;
         state->audio_subscribed = false;
         state->passkey_visible = false;
         state->unpair_confirm_open = false;
@@ -475,6 +498,14 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         }
         break;
 
+    case RECORDER_EVENT_RX_VOICE_SET:
+        if (state->ble_connected && state->ble_secure &&
+            event->connection_generation == state->connection_generation &&
+            event->rx.type == RECORDER_RX_VOICE_SET) {
+            state->voice_enabled = event->rx.data.voice_set.enabled;
+        }
+        break;
+
     case RECORDER_EVENT_RX_CHEER: {
         uint32_t dur_ms;
         if (!state->ble_secure ||
@@ -490,7 +521,7 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         state->cheer_until_ms = now_ms + (uint64_t)dur_ms;
         state->muyu_visible = false;
         state->weekly_visible = false;
-        if (out_action != NULL) {
+        if (state->voice_enabled && out_action != NULL) {
             out_action->type = RECORDER_ACTION_CHEER;
         }
         break;
@@ -515,7 +546,7 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
                           event->rx.data.muyu_weekly.peak_day);
         state->muyu_visible = false;
         state->cheer_visible = false;
-        if (out_action != NULL) {
+        if (state->voice_enabled && out_action != NULL) {
             out_action->type = RECORDER_ACTION_MUYU_WEEKLY;
         }
         break;
@@ -544,7 +575,7 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         state->muyu_visible = false;
         state->cheer_visible = false;
         state->weekly_visible = false;
-        if (out_action != NULL) {
+        if (state->voice_enabled && out_action != NULL) {
             out_action->type = RECORDER_ACTION_NOTE_ACK;
         }
         break;
@@ -593,39 +624,19 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         break;
 
     case RECORDER_EVENT_KEY_DOUBLE:
-        state->screen_until_ms = now_ms + RECORDER_SCREEN_IDLE_TIMEOUT_MS;
-        if (state->passkey_visible || state->unpair_confirm_open) {
-            break;
-        }
-        if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
-            break;
-        }
-        recorder_dispatch_slot_binding(
-            state, &state->keymap[recorder_slot_from_key_event(event->key, event->type)],
-            now_ms, out_action);
-        break;
-
     case RECORDER_EVENT_KEY_LONG:
-        state->screen_until_ms = now_ms + RECORDER_SCREEN_IDLE_TIMEOUT_MS;
-        if (state->passkey_visible) {
-            break;
-        }
-        if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
-            break;
-        }
-        recorder_dispatch_slot_binding(
-            state, &state->keymap[recorder_slot_from_key_event(event->key, event->type)],
-            now_ms, out_action);
-        break;
-
     case RECORDER_EVENT_KEY_CLICK:
+        if (state->unpair_confirm_open && event->type == RECORDER_EVENT_KEY_DOUBLE) {
+            break;
+        }
         state->screen_until_ms = now_ms + RECORDER_SCREEN_IDLE_TIMEOUT_MS;
-        if (state->passkey_visible) {
+        if (state->passkey_visible || unpair_expired) {
             break;
         }
         if (state->unpair_confirm_open) {
             state->unpair_confirm_open = false;
-            if (event->key == RECORDER_KEY_OK) {
+            if (event->type == RECORDER_EVENT_KEY_CLICK && event->key == RECORDER_KEY_OK) {
+                state->voice_enabled = false;
                 if (out_action != NULL) {
                     out_action->type = RECORDER_ACTION_UNPAIR;
                 }
@@ -636,7 +647,10 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
             break;
         }
 
-        if (state->mode == RECORDER_MODE_RECORDING || state->mode == RECORDER_MODE_PAUSED) {
+        if (had_session) {
+            if (event->type != RECORDER_EVENT_KEY_CLICK) {
+                break;
+            }
             if (event->key == RECORDER_KEY_OK) {
                 uint32_t final_elapsed = recorder_compute_elapsed_ms(state, now_ms);
                 if (out_action != NULL) {
@@ -704,7 +718,8 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
             break;
         }
 
-        if (event->key == RECORDER_KEY_OK && state->mode == RECORDER_MODE_ERROR) {
+        if (event->type == RECORDER_EVENT_KEY_CLICK && event->key == RECORDER_KEY_OK &&
+            state->mode == RECORDER_MODE_ERROR) {
             state->mode = state->ble_secure ? RECORDER_MODE_READY
                                             : (state->ble_connected ? RECORDER_MODE_PAIRING
                                                                     : RECORDER_MODE_OFFLINE);
@@ -721,7 +736,12 @@ void recorder_state_reduce(recorder_state_t *state, const recorder_event_t *even
         break;
     }
 
-    recorder_refresh_screen_awake(state, now_ms);
+    /* Surface failures and disconnects even after a long pause. */
+    if (had_session && state->mode != RECORDER_MODE_RECORDING &&
+        state->mode != RECORDER_MODE_PAUSED) {
+        state->screen_until_ms = now_ms + RECORDER_SCREEN_IDLE_TIMEOUT_MS;
+    }
+    recorder_refresh_screen(state, now_ms);
 }
 
 void recorder_state_snapshot(const recorder_state_t *state,
@@ -764,6 +784,7 @@ void recorder_state_snapshot(const recorder_state_t *state,
     out_snapshot->note_visible = state->note_visible;
     out_snapshot->note_ok = state->note_ok;
     out_snapshot->screen_awake = state->screen_awake;
+    out_snapshot->screen_brightness_pct = state->screen_brightness_pct;
     recorder_copy_str(out_snapshot->note_title, sizeof(out_snapshot->note_title),
                       state->note_title);
     recorder_copy_str(out_snapshot->note_body, sizeof(out_snapshot->note_body),

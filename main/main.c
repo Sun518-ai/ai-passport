@@ -7,9 +7,12 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_pm.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -23,7 +26,9 @@
 #include "buddy_ble.h"
 #include "cheer_audio.h"
 #include "recorder_adpcm.h"
+#include "recorder_playback.h"
 #include "recorder_protocol.h"
+#include "recorder_power.h"
 #include "recorder_ring.h"
 #include "recorder_state.h"
 #include "recorder_ui.h"
@@ -37,8 +42,8 @@
 #define RECORDER_TX_PRIORITY 5U
 #define RECORDER_CAPTURE_PRIORITY 6U
 #define RECORDER_APP_TICK_MS 100U
-#define RECORDER_BATTERY_SAMPLE_MS 10000ULL
-#define RECORDER_STATUS_REPORT_MS 1000ULL
+#define RECORDER_IDLE_TICK_MS 1000U
+#define RECORDER_POWER_LOG_MS 60000ULL
 #define RECORDER_OVERFLOW_CONSECUTIVE_LIMIT 40U
 #define RECORDER_STOP_DRAIN_MS 150U
 
@@ -58,21 +63,13 @@ static TaskHandle_t s_tx_task_handle;
 static TaskHandle_t s_muyu_audio_task_handle;
 
 #define MUYU_TONE_SAMPLES 2880U /* 180 ms @ 16 kHz */
-#define AUDIO_NOTIFY_MUYU_BIT (1UL << 0)
-#define AUDIO_NOTIFY_CHEER_BIT (1UL << 1)
-#define AUDIO_NOTIFY_WEEKLY_BIT (1UL << 2)
-#define AUDIO_NOTIFY_SPK_BIT (1UL << 3)
-#define SPK_RING_CAPACITY 32U
 #define SPK_PREBUFFER_FRAMES 6U
 #define SPK_PREBUFFER_MAX_WAIT_MS 180U
 #define SPK_UNDERRUN_WAIT_MS 160U
 static int16_t s_muyu_tone[MUYU_TONE_SAMPLES];
 static int16_t s_cheer_pcm[RECORDER_AUDIO_FRAME_SAMPLES];
-static uint8_t s_spk_ring[SPK_RING_CAPACITY][RECORDER_AUDIO_FRAME_BYTES];
+static recorder_playback_t s_playback;
 static uint8_t s_spk_frame_tmp[RECORDER_AUDIO_FRAME_BYTES];
-static size_t s_spk_head;
-static size_t s_spk_tail;
-static size_t s_spk_count;
 static portMUX_TYPE s_spk_lock = portMUX_INITIALIZER_UNLOCKED;
 
 /* Static audio pipeline buffers (zero heap fragmentation). */
@@ -83,6 +80,8 @@ static uint8_t s_capture_frame[RECORDER_AUDIO_FRAME_BYTES];
 static uint8_t s_tx_frame[RECORDER_AUDIO_FRAME_BYTES];
 static recorder_adpcm_state_t s_adpcm_state;
 
+static SemaphoreHandle_t s_audio_mutex;
+static recorder_audio_power_t s_audio_power;
 static atomic_bool s_audio_ready;
 static atomic_bool s_spk_playing;
 static atomic_bool s_battery_ready;
@@ -101,6 +100,52 @@ static uint64_t recorder_now_ms(void)
     return (uint64_t)esp_timer_get_time() / 1000ULL;
 }
 
+// Only the two PCM workers take references. Never hold the mutex across PCM I/O.
+static bool audio_begin(void)
+{
+    if (!atomic_load_explicit(&s_audio_ready, memory_order_acquire)) {
+        return false;
+    }
+    xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    bool ok = s_audio_power.users != 0U || bsp_audio_wake() == ESP_OK;
+    if (ok) {
+        recorder_audio_acquire(&s_audio_power);
+    }
+    xSemaphoreGive(s_audio_mutex);
+    return ok;
+}
+
+static void audio_end(void)
+{
+    xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    recorder_audio_release(&s_audio_power, recorder_now_ms());
+    xSemaphoreGive(s_audio_mutex);
+}
+
+static void audio_idle_check(uint64_t now_ms)
+{
+    if (s_audio_mutex == NULL || xSemaphoreTake(s_audio_mutex, 0) != pdTRUE) {
+        return;
+    }
+    if (recorder_audio_suspend_due(&s_audio_power, now_ms)) {
+        esp_err_t err = bsp_audio_sleep();
+        s_audio_power.suspend_at_ms = 0;
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Audio suspend failed: %s", esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "ES8311 suspended, I2S stopped");
+        }
+    }
+    xSemaphoreGive(s_audio_mutex);
+}
+
+static void wake_app(void)
+{
+    if (s_app_task_handle != NULL) {
+        xTaskNotifyGive(s_app_task_handle);
+    }
+}
+
 static void recorder_post_event(const recorder_event_t *event)
 {
     if (s_event_queue == NULL || event == NULL) {
@@ -108,6 +153,8 @@ static void recorder_post_event(const recorder_event_t *event)
     }
     if (xQueueSend(s_event_queue, event, 0) != pdTRUE) {
         ESP_LOGW(TAG, "Event queue full, dropping event type %d", (int)event->type);
+    } else {
+        wake_app();
     }
 }
 
@@ -142,6 +189,14 @@ static void on_key(bsp_btn_t button, bsp_btn_ev_t ev, void *context)
     recorder_post_event(&event);
 }
 
+static void playback_link(uint32_t generation, bool secure)
+{
+    // Revoke immediately even if the application's event queue is full.
+    taskENTER_CRITICAL(&s_spk_lock);
+    recorder_playback_link(&s_playback, generation, secure);
+    taskEXIT_CRITICAL(&s_spk_lock);
+}
+
 static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
 {
     recorder_event_t event = {0};
@@ -155,6 +210,7 @@ static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
     case BUDDY_BLE_EVENT_CONNECTED:
         event.type = RECORDER_EVENT_BLE_CONNECTED;
         event.connection_generation = ble_event->data.connected.connection_generation;
+        playback_link(event.connection_generation, false);
         recorder_post_event(&event);
         break;
 
@@ -163,6 +219,7 @@ static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
         event.type = RECORDER_EVENT_BLE_DISCONNECTED;
         event.status = ble_event->data.disconnected.reason;
         event.connection_generation = ble_event->data.disconnected.connection_generation;
+        playback_link(event.connection_generation, false);
         recorder_post_event(&event);
         break;
 
@@ -170,6 +227,7 @@ static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
         event.type = RECORDER_EVENT_BLE_PASSKEY;
         event.passkey = ble_event->data.passkey.value;
         event.connection_generation = ble_event->data.passkey.connection_generation;
+        playback_link(event.connection_generation, false);
         recorder_post_event(&event);
         break;
 
@@ -181,6 +239,7 @@ static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
                        ble_event->data.encryption.encrypted &&
                        ble_event->data.encryption.authenticated &&
                        ble_event->data.encryption.bonded;
+        playback_link(event.connection_generation, event.secure);
         recorder_post_event(&event);
         break;
 
@@ -202,6 +261,8 @@ static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
             item.connection_generation = ble_event->data.rx_line.connection_generation;
             if (xQueueSend(s_rx_queue, &item, 0) != pdTRUE) {
                 ESP_LOGW(TAG, "RX queue full, dropping control line");
+            } else {
+                wake_app();
             }
         }
         break;
@@ -209,18 +270,13 @@ static void on_ble_event(const buddy_ble_event_t *ble_event, void *context)
     case BUDDY_BLE_EVENT_AUDIO_RX:
         if (ble_event->data.audio_rx.data != NULL &&
             ble_event->data.audio_rx.length == RECORDER_AUDIO_FRAME_BYTES) {
-            bool pushed = false;
             taskENTER_CRITICAL(&s_spk_lock);
-            if (s_spk_count < SPK_RING_CAPACITY) {
-                memcpy(s_spk_ring[s_spk_head], ble_event->data.audio_rx.data,
-                       RECORDER_AUDIO_FRAME_BYTES);
-                s_spk_head = (s_spk_head + 1U) % SPK_RING_CAPACITY;
-                ++s_spk_count;
-                pushed = true;
-            }
+            bool pushed = recorder_playback_push(&s_playback,
+                                                  ble_event->data.audio_rx.connection_generation,
+                                                  ble_event->data.audio_rx.data);
             taskEXIT_CRITICAL(&s_spk_lock);
             if (pushed && s_muyu_audio_task_handle != NULL) {
-                (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_SPK_BIT, eSetBits);
+                xTaskNotifyGive(s_muyu_audio_task_handle);
             }
         }
         break;
@@ -253,17 +309,25 @@ static void recorder_ring_locked_stats(uint8_t *out_fill_pct, uint32_t *out_drop
 static void recorder_capture_task(void *context)
 {
     uint32_t consecutive_drops = 0U;
+    bool audio_held = false;
 
     (void)context;
     for (;;) {
         if (!atomic_load_explicit(&s_capture_active, memory_order_acquire)) {
             consecutive_drops = 0U;
             atomic_store_explicit(&s_capture_audio_level, 0U, memory_order_relaxed);
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+            if (audio_held) {
+                audio_end();
+                audio_held = false;
+            }
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
 
-        if (bsp_audio_read(s_capture_pcm, sizeof(s_capture_pcm)) != ESP_OK) {
+        if (!audio_held) {
+            audio_held = audio_begin();
+        }
+        if (!audio_held || bsp_audio_read(s_capture_pcm, sizeof(s_capture_pcm)) != ESP_OK) {
             recorder_event_t err_event = {.type = RECORDER_EVENT_AUDIO_ERROR};
             atomic_store_explicit(&s_capture_active, false, memory_order_release);
             recorder_post_event(&err_event);
@@ -338,7 +402,7 @@ static void recorder_tx_task(void *context)
         taskEXIT_CRITICAL(&s_ring_lock);
 
         if (!have_frame) {
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
 
@@ -429,6 +493,16 @@ static void muyu_nvs_save(const recorder_state_t *state)
     (void)nvs_set_u32(handle, "delta", state->muyu_unsynced_delta);
     (void)nvs_commit(handle);
     nvs_close(handle);
+}
+
+static void queue_feedback(uint32_t generation, recorder_action_type_t action)
+{
+    taskENTER_CRITICAL(&s_spk_lock);
+    bool queued = recorder_playback_request(&s_playback, generation, action);
+    taskEXIT_CRITICAL(&s_spk_lock);
+    if (queued && s_muyu_audio_task_handle != NULL) {
+        xTaskNotifyGive(s_muyu_audio_task_handle);
+    }
 }
 
 static void recorder_execute_action(recorder_state_t *state, const recorder_action_t *action)
@@ -526,6 +600,7 @@ static void recorder_execute_action(recorder_state_t *state, const recorder_acti
 
     case RECORDER_ACTION_UNPAIR:
         atomic_store_explicit(&s_capture_active, false, memory_order_release);
+        playback_link(state->connection_generation, false);
         recorder_ring_locked_reset();
         if (buddy_ble_delete_bonds() != ESP_OK) {
             recorder_event_t res = {
@@ -537,9 +612,7 @@ static void recorder_execute_action(recorder_state_t *state, const recorder_acti
         break;
 
     case RECORDER_ACTION_MUYU_TAP:
-        if (s_muyu_audio_task_handle != NULL) {
-            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_MUYU_BIT, eSetBits);
-        }
+        queue_feedback(state->connection_generation, action->type);
         if (state->ble_secure && action->muyu_delta > 0U &&
             recorder_protocol_format_muyu_tap(json, sizeof(json), &len,
                                               action->muyu_delta, action->muyu_today)) {
@@ -562,21 +635,12 @@ static void recorder_execute_action(recorder_state_t *state, const recorder_acti
         break;
 
     case RECORDER_ACTION_MUYU_WEEKLY:
-        bsp_display_backlight(100);
-        if (s_muyu_audio_task_handle != NULL) {
-            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_WEEKLY_BIT, eSetBits);
-        }
-        break;
-
     case RECORDER_ACTION_NOTE_ACK:
-        bsp_display_backlight(100);
-        if (s_muyu_audio_task_handle != NULL) {
-            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_MUYU_BIT, eSetBits);
-        }
+    case RECORDER_ACTION_CHEER:
+        queue_feedback(state->connection_generation, action->type);
         break;
 
     case RECORDER_ACTION_WORKFLOW_TRIGGER:
-        bsp_display_backlight(100);
         if (state->ble_secure && action->workflow_name[0] != '\0' &&
             recorder_protocol_format_workflow(json, sizeof(json), &len, action->workflow_name)) {
             (void)recorder_send_control_json(json, len, action->connection_generation);
@@ -585,13 +649,6 @@ static void recorder_execute_action(recorder_state_t *state, const recorder_acti
 
     case RECORDER_ACTION_KEYMAP_SAVE:
         keymap_nvs_save(state);
-        break;
-
-    case RECORDER_ACTION_CHEER:
-        bsp_display_backlight(100);
-        if (s_muyu_audio_task_handle != NULL) {
-            (void)xTaskNotify(s_muyu_audio_task_handle, AUDIO_NOTIFY_CHEER_BIT, eSetBits);
-        }
         break;
 
     case RECORDER_ACTION_NONE:
@@ -629,128 +686,167 @@ static void muyu_tone_generate(void)
     }
 }
 
-static void muyu_audio_task(void *arg)
+static bool playback_current(uint32_t revision)
 {
-    uint32_t bits = 0;
-
-    (void)arg;
-    for (;;) {
-        if (xTaskNotifyWait(0U, UINT32_MAX, &bits, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
-        if (!atomic_load_explicit(&s_audio_ready, memory_order_acquire)) {
-            continue;
-        }
-        if ((bits & AUDIO_NOTIFY_SPK_BIT) != 0U) {
-            uint64_t wait_start = recorder_now_ms();
-            atomic_store_explicit(&s_spk_playing, true, memory_order_release);
-            /* Prebuffer a few frames before starting I2S playback to prevent BLE jitter clicks. */
-            while (recorder_now_ms() - wait_start < SPK_PREBUFFER_MAX_WAIT_MS) {
-                size_t cur_count;
-                taskENTER_CRITICAL(&s_spk_lock);
-                cur_count = s_spk_count;
-                taskEXIT_CRITICAL(&s_spk_lock);
-                if (cur_count >= SPK_PREBUFFER_FRAMES) {
-                    break;
-                }
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-
-            bsp_audio_set_volume(78U);
-            for (;;) {
-                bool have_frame = false;
-                taskENTER_CRITICAL(&s_spk_lock);
-                if (s_spk_count > 0U) {
-                    memcpy(s_spk_frame_tmp, s_spk_ring[s_spk_tail], RECORDER_AUDIO_FRAME_BYTES);
-                    s_spk_tail = (s_spk_tail + 1U) % SPK_RING_CAPACITY;
-                    --s_spk_count;
-                    have_frame = true;
-                }
-                taskEXIT_CRITICAL(&s_spk_lock);
-
-                if (!have_frame) {
-                    uint32_t more_bits = 0U;
-                    if (xTaskNotifyWait(0U, AUDIO_NOTIFY_SPK_BIT, &more_bits,
-                                        pdMS_TO_TICKS(SPK_UNDERRUN_WAIT_MS)) == pdTRUE &&
-                        (more_bits & AUDIO_NOTIFY_SPK_BIT) != 0U) {
-                        continue;
-                    }
-                    break;
-                }
-
-                {
-                    recorder_audio_frame_header_t hdr;
-                    if (recorder_adpcm_decode_frame(s_spk_frame_tmp, &hdr, s_cheer_pcm)) {
-                        (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
-                    }
-                }
-            }
-            /* Flush 2 silent frames so I2S DMA stops cleanly without a pop. */
-            memset(s_cheer_pcm, 0, sizeof(s_cheer_pcm));
-            (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
-            (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
-            bsp_audio_set_volume(75U);
-            atomic_store_explicit(&s_spk_playing, false, memory_order_release);
-        }
-        if ((bits & AUDIO_NOTIFY_CHEER_BIT) != 0U) {
-            bsp_audio_set_volume(92U);
-            for (size_t i = 0U; i < CHEER_AUDIO_FRAME_COUNT; ++i) {
-                recorder_audio_frame_header_t hdr;
-                if (recorder_adpcm_decode_frame(g_cheer_audio_frames[i], &hdr, s_cheer_pcm)) {
-                    (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
-                }
-            }
-            bsp_audio_set_volume(75U);
-        } else if ((bits & AUDIO_NOTIFY_WEEKLY_BIT) != 0U) {
-            for (int i = 0; i < 3; ++i) {
-                (void)bsp_audio_write(s_muyu_tone, sizeof(s_muyu_tone));
-                vTaskDelay(pdMS_TO_TICKS(110));
-            }
-        } else if ((bits & AUDIO_NOTIFY_MUYU_BIT) != 0U) {
-            (void)bsp_audio_write(s_muyu_tone, sizeof(s_muyu_tone));
-        }
-    }
+    taskENTER_CRITICAL(&s_spk_lock);
+    bool current = recorder_playback_current(&s_playback, revision);
+    taskEXIT_CRITICAL(&s_spk_lock);
+    return current;
 }
 
-static uint8_t recorder_battery_mv_to_pct(int mv)
+static void discard_speaker_frames(uint32_t revision)
 {
-    if (mv <= 3300) {
-        return 0U;
+    taskENTER_CRITICAL(&s_spk_lock);
+    if (s_playback.revision == revision) {
+        s_playback.head = s_playback.count = 0;
     }
-    if (mv >= 4180) {
-        return 100U;
+    taskEXIT_CRITICAL(&s_spk_lock);
+}
+
+static void play_speaker_stream(uint32_t revision)
+{
+    uint64_t wait_start = recorder_now_ms();
+    atomic_store_explicit(&s_spk_playing, true, memory_order_release);
+    wake_app();
+    // Prebuffer to absorb BLE jitter. A mute revokes the whole stream.
+    while (recorder_now_ms() - wait_start < SPK_PREBUFFER_MAX_WAIT_MS) {
+        taskENTER_CRITICAL(&s_spk_lock);
+        bool wait = recorder_playback_current(&s_playback, revision) &&
+                    s_playback.count < SPK_PREBUFFER_FRAMES;
+        taskEXIT_CRITICAL(&s_spk_lock);
+        if (!wait) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    return (uint8_t)(((mv - 3300) * 100) / (4180 - 3300));
+
+    bsp_audio_set_volume(78U);
+    bool write_failed = false;
+    for (;;) {
+        taskENTER_CRITICAL(&s_spk_lock);
+        bool have_frame = recorder_playback_pop(&s_playback, revision, s_spk_frame_tmp);
+        taskEXIT_CRITICAL(&s_spk_lock);
+        if (!have_frame) {
+            if (playback_current(revision) &&
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SPK_UNDERRUN_WAIT_MS))) {
+                continue;
+            }
+            break;
+        }
+        recorder_audio_frame_header_t hdr;
+        if (recorder_adpcm_decode_frame(s_spk_frame_tmp, &hdr, s_cheer_pcm) &&
+            playback_current(revision) &&
+            bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm)) != ESP_OK) {
+            discard_speaker_frames(revision);
+            write_failed = true;
+            break;
+        }
+    }
+    // Flush the DMA tail without playing any more speech.
+    if (!write_failed) {
+        memset(s_cheer_pcm, 0, sizeof(s_cheer_pcm));
+        if (bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm)) == ESP_OK) {
+            (void)bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm));
+        }
+    }
+    bsp_audio_set_volume(75U);
+    atomic_store_explicit(&s_spk_playing, false, memory_order_release);
+    wake_app();
+}
+
+static void muyu_audio_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        // Notifications only wake us. Muting can discard any pending automatic
+        // sound, including one whose notification was already delivered.
+        taskENTER_CRITICAL(&s_spk_lock);
+        uint32_t revision = s_playback.revision;
+        bool stream = s_playback.count != 0;
+        recorder_action_type_t action = RECORDER_ACTION_NONE;
+        if (!stream) {
+            if (s_playback.tap) {
+                action = RECORDER_ACTION_MUYU_TAP;
+                s_playback.tap = false;
+            } else {
+                action = s_playback.feedback;
+                s_playback.feedback = RECORDER_ACTION_NONE;
+            }
+        }
+        taskEXIT_CRITICAL(&s_spk_lock);
+        if (!stream && action == RECORDER_ACTION_NONE) {
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        if (action != RECORDER_ACTION_MUYU_TAP && !playback_current(revision)) {
+            continue;
+        }
+        if (!audio_begin()) {
+            discard_speaker_frames(revision);
+            continue;
+        }
+        if (stream) {
+            play_speaker_stream(revision);
+        } else if (action == RECORDER_ACTION_CHEER) {
+            bsp_audio_set_volume(92U);
+            for (size_t i = 0U; i < CHEER_AUDIO_FRAME_COUNT && playback_current(revision); ++i) {
+                recorder_audio_frame_header_t hdr;
+                if (recorder_adpcm_decode_frame(g_cheer_audio_frames[i], &hdr, s_cheer_pcm) &&
+                    bsp_audio_write(s_cheer_pcm, sizeof(s_cheer_pcm)) != ESP_OK) {
+                    break;
+                }
+            }
+            bsp_audio_set_volume(75U);
+        } else if (action == RECORDER_ACTION_MUYU_WEEKLY) {
+            for (int i = 0; i < 3 && playback_current(revision); ++i) {
+                if (bsp_audio_write(s_muyu_tone, sizeof(s_muyu_tone)) != ESP_OK) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(110));
+            }
+        } else if (action == RECORDER_ACTION_MUYU_TAP || playback_current(revision)) {
+            (void)bsp_audio_write(s_muyu_tone, sizeof(s_muyu_tone));
+        }
+        audio_end();
+    }
 }
 
 static void recorder_sample_battery(recorder_state_t *state)
 {
-    static bool s_logged_once = false;
-    int soc;
-    int mv;
+    int soc = -1;
+    int mv = -1;
+    if (atomic_load_explicit(&s_battery_ready, memory_order_acquire)) {
+        soc = bsp_battery_soc();
+        mv = bsp_battery_mv();
+    }
+    // Don't infer SOC from a single loaded cell voltage or conflate an I2C error with 0%.
+    bool valid = soc >= 0 && soc <= 100;
+    recorder_state_update_battery(state, valid, valid ? (uint8_t)soc : 0U,
+                                  mv >= 2500 && mv <= 4500 ? (uint16_t)mv : 0U);
+}
 
-    if (!atomic_load_explicit(&s_battery_ready, memory_order_acquire)) {
-        recorder_state_update_battery(state, false, 0U, 0U);
+static void recorder_apply_screen(const recorder_ui_snapshot_t *snapshot, uint8_t *brightness)
+{
+    uint8_t target = atomic_load_explicit(&s_spk_playing, memory_order_acquire)
+                         ? RECORDER_SCREEN_BRIGHT_PCT : snapshot->screen_brightness_pct;
+    if ((!target && !*brightness) || !bsp_lvgl_lock(200)) {
         return;
     }
-    soc = bsp_battery_soc();
-    mv = bsp_battery_mv();
-    if (!s_logged_once) {
-        ESP_LOGI(TAG, "CW2017 sample: soc=%d%% mv=%dmV", soc, mv);
-        s_logged_once = true;
-    }
-    if (mv < 0 || mv > UINT16_MAX) {
-        mv = 0;
-    }
-    if (soc < 0 || soc > 100) {
-        if (mv >= 2500) {
-            soc = (int)recorder_battery_mv_to_pct(mv);
-        } else {
-            recorder_state_update_battery(state, false, 0U, 0U);
-            return;
+    bool toggle = *brightness == UINT8_MAX || (target == 0) != (*brightness == 0);
+    if (toggle && bsp_display_set_visible(target != 0) != ESP_OK) {
+        // Retry on the next tick. A failed DISPOFF has already darkened the backlight.
+        *brightness = UINT8_MAX;
+        ESP_LOGW(TAG, "Panel visibility change failed");
+    } else {
+        if (target) {
+            recorder_ui_render(snapshot);
+            if (target != *brightness) {
+                bsp_display_backlight(target);
+            }
         }
+        *brightness = target;
     }
-    recorder_state_update_battery(state, true, (uint8_t)soc, (uint16_t)mv);
+    bsp_lvgl_unlock();
 }
 
 static void recorder_app_task(void *context)
@@ -760,9 +856,12 @@ static void recorder_app_task(void *context)
     recorder_event_t event;
     recorder_action_t action;
     recorder_rx_item_t rx_item;
-    uint64_t last_battery_ms = 0ULL;
-    uint64_t last_status_ms = 0ULL;
-    bool last_screen_on = true;
+    uint64_t last_battery_ms = recorder_now_ms();
+    uint64_t last_log_ms = 0;
+    uint32_t status_sent = 0;
+    recorder_report_t report = {0};
+    recorder_link_power_t link = {0};
+    uint8_t brightness = RECORDER_SCREEN_BRIGHT_PCT;
 
     (void)context;
     recorder_state_init(&state);
@@ -772,7 +871,6 @@ static void recorder_app_task(void *context)
 
     for (;;) {
         uint64_t now_ms;
-        bool handled = false;
         uint8_t fill_pct = 0U;
         uint32_t dropped = 0U;
         uint8_t level;
@@ -780,43 +878,54 @@ static void recorder_app_task(void *context)
         uint32_t total_frames;
         bool audio_sub;
 
-        if (xQueueReceive(s_event_queue, &event, pdMS_TO_TICKS(RECORDER_APP_TICK_MS)) == pdTRUE) {
+        // Both queues notify the task. A long off-screen timeout must not delay incoming control.
+        uint32_t wait_ms = brightness ? RECORDER_APP_TICK_MS : RECORDER_IDLE_TICK_MS;
+        (void)ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(wait_ms));
+        if (xQueueReceive(s_event_queue, &event, 0) == pdTRUE) {
             now_ms = recorder_now_ms();
             recorder_state_reduce(&state, &event, now_ms, &action);
             recorder_execute_action(&state, &action);
-            handled = true;
         }
 
-        while (xQueueReceive(s_rx_queue, &rx_item, 0) == pdTRUE) {
+        for (unsigned n = 0; n < RECORDER_RX_QUEUE_DEPTH &&
+                             xQueueReceive(s_rx_queue, &rx_item, 0) == pdTRUE; ++n) {
             recorder_rx_message_t parsed;
             if (recorder_protocol_parse_line(rx_item.data, rx_item.length, &parsed)) {
                 memset(&event, 0, sizeof(event));
                 event.connection_generation = rx_item.connection_generation;
                 event.rx = parsed;
-                event.type = parsed.type == RECORDER_RX_REC_ACK
-                                 ? RECORDER_EVENT_RX_ACK
-                                 : (parsed.type == RECORDER_RX_CHEER
-                                        ? RECORDER_EVENT_RX_CHEER
-                                        : (parsed.type == RECORDER_RX_MUYU_WEEKLY
-                                               ? RECORDER_EVENT_RX_MUYU_WEEKLY
-                                               : (parsed.type == RECORDER_RX_NOTE_ACK
-                                                      ? RECORDER_EVENT_RX_NOTE_ACK
-                                                      : (parsed.type == RECORDER_RX_KEYMAP_SET
-                                                             ? RECORDER_EVENT_RX_KEYMAP_SET
-                                                             : RECORDER_EVENT_RX_TIME_SYNC))));
+                switch (parsed.type) {
+                case RECORDER_RX_REC_ACK: event.type = RECORDER_EVENT_RX_ACK; break;
+                case RECORDER_RX_TIME_SYNC: event.type = RECORDER_EVENT_RX_TIME_SYNC; break;
+                case RECORDER_RX_CHEER: event.type = RECORDER_EVENT_RX_CHEER; break;
+                case RECORDER_RX_MUYU_WEEKLY: event.type = RECORDER_EVENT_RX_MUYU_WEEKLY; break;
+                case RECORDER_RX_NOTE_ACK: event.type = RECORDER_EVENT_RX_NOTE_ACK; break;
+                case RECORDER_RX_KEYMAP_SET: event.type = RECORDER_EVENT_RX_KEYMAP_SET; break;
+                case RECORDER_RX_VOICE_SET: event.type = RECORDER_EVENT_RX_VOICE_SET; break;
+                default: continue;
+                }
                 now_ms = recorder_now_ms();
                 recorder_state_reduce(&state, &event, now_ms, &action);
+                if (event.type == RECORDER_EVENT_RX_VOICE_SET && state.ble_secure &&
+                    state.ble_connected && state.connection_generation == event.connection_generation) {
+                    taskENTER_CRITICAL(&s_spk_lock);
+                    bool applied = recorder_playback_set(&s_playback, event.connection_generation,
+                                                         state.voice_enabled);
+                    taskEXIT_CRITICAL(&s_spk_lock);
+                    if (!applied) {
+                        state.voice_enabled = false;
+                    }
+                    // Acknowledge even an idempotent sync, without waiting for the 15 s timer.
+                    report.attempted = false;
+                }
                 recorder_execute_action(&state, &action);
-                handled = true;
             }
         }
 
         now_ms = recorder_now_ms();
-        if (!handled) {
-            memset(&event, 0, sizeof(event));
-            event.type = RECORDER_EVENT_TICK;
-            recorder_state_reduce(&state, &event, now_ms, &action);
-        }
+        memset(&event, 0, sizeof(event));
+        event.type = RECORDER_EVENT_TICK;
+        recorder_state_reduce(&state, &event, now_ms, &action);
 
         recorder_ring_locked_stats(&fill_pct, &dropped, NULL);
         level = (uint8_t)atomic_load_explicit(&s_capture_audio_level, memory_order_relaxed);
@@ -832,36 +941,54 @@ static void recorder_app_task(void *context)
             last_battery_ms = now_ms;
         }
 
-        if (state.ble_secure && now_ms - last_status_ms >= RECORDER_STATUS_REPORT_MS) {
+        audio_idle_check(now_ms);
+        bool playing = atomic_load_explicit(&s_spk_playing, memory_order_acquire);
+        if (recorder_link_change_due(&link, &state, playing, now_ms)) {
+            buddy_ble_suggest_interval(state.connection_generation, link.streaming);
+        }
+        if (recorder_report_due(&report, &state, now_ms)) {
             char json[RECORDER_JSON_LINE_MAX];
             size_t len = 0U;
             const recorder_status_msg_t status_msg = {
-                .battery = state.battery_available ? state.battery_percent : 0U,
-                .battery_mv = state.battery_available ? state.battery_mv : 0U,
+                .battery_available = state.battery_available,
+                .battery = state.battery_percent,
+                .battery_mv = state.battery_mv,
                 .buf_pct = state.buf_pct,
                 .state = recorder_mode_to_string(state.mode),
                 .session_id = state.session_id,
                 .elapsed_ms = state.elapsed_ms,
                 .dropped = state.dropped_frames,
+                .voice_enabled = state.voice_enabled,
             };
-            if (recorder_protocol_format_status(json, sizeof(json), &len, &status_msg)) {
-                recorder_send_control_json(json, len, state.connection_generation);
+            bool sent = recorder_protocol_format_status(json, sizeof(json), &len, &status_msg) &&
+                        recorder_send_control_json(json, len, state.connection_generation);
+            recorder_report_result(&report, &state, now_ms, sent);
+            if (sent) {
+                ++status_sent;
             }
-            last_status_ms = now_ms;
         }
 
         recorder_state_snapshot(&state, &snapshot);
-        {
-            bool want_screen_on =
-                snapshot.screen_awake || atomic_load_explicit(&s_spk_playing, memory_order_acquire);
-            if (want_screen_on != last_screen_on) {
-                bsp_display_backlight(want_screen_on ? 100 : 0);
-                last_screen_on = want_screen_on;
+        recorder_apply_screen(&snapshot, &brightness);
+        if (!last_log_ms || now_ms - last_log_ms >= RECORDER_POWER_LOG_MS) {
+            char soc[8] = "n/a";
+            if (state.battery_available) {
+                snprintf(soc, sizeof(soc), "%u%%", (unsigned)state.battery_percent);
             }
-            if (want_screen_on && bsp_lvgl_lock(200)) {
-                recorder_ui_render(&snapshot);
-                bsp_lvgl_unlock();
+            ESP_LOGI(TAG, "Power: soc=%s mv=%u screen=%u mode=%s secure=%d gen=%lu "
+                          "voice=%d status_tx=%lu heap=%lu min=%lu",
+                     soc, (unsigned)state.battery_mv, (unsigned)brightness,
+                     recorder_mode_to_string(state.mode), state.ble_secure,
+                     (unsigned long)state.connection_generation, state.voice_enabled,
+                     (unsigned long)status_sent,
+                     (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)esp_get_minimum_free_heap_size());
+#ifdef CONFIG_PM_PROFILING
+            if (last_log_ms && !brightness) {
+                esp_pm_dump_locks(stdout);
             }
+#endif
+            last_log_ms = now_ms;
         }
     }
 }
@@ -888,6 +1015,17 @@ void app_main(void)
     esp_err_t err;
 
     ESP_LOGI(TAG, "AI Passport BLE Voice Recorder starting");
+#ifdef CONFIG_PM_ENABLE
+    // Keep BLE and USB available. Connected light sleep needs separate link testing.
+    const esp_pm_config_t power = {
+        .min_freq_mhz = CONFIG_XTAL_FREQ,
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .light_sleep_enable = false,
+    };
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_pm_configure(&power));
+#else
+    ESP_LOGW(TAG, "DFS disabled; regenerate sdkconfig from sdkconfig.defaults");
+#endif
     if (recorder_nvs_init() != ESP_OK) {
         ESP_LOGE(TAG, "NVS initialization failed");
         return;
@@ -902,7 +1040,7 @@ void app_main(void)
         ESP_LOGE(TAG, "Display/LVGL initialization failed");
         return;
     }
-    bsp_display_backlight(100);
+    bsp_display_backlight(RECORDER_SCREEN_BRIGHT_PCT);
 
     if (bsp_lvgl_lock(1000)) {
         recorder_ui_init();
@@ -911,13 +1049,15 @@ void app_main(void)
 
     atomic_store_explicit(&s_battery_ready, bsp_battery_init() == ESP_OK, memory_order_release);
 
-    err = bsp_audio_init();
+    s_audio_mutex = xSemaphoreCreateMutex();
+    err = s_audio_mutex ? bsp_audio_init() : ESP_ERR_NO_MEM;
     if (err == ESP_OK) {
         err = bsp_audio_set_format(RECORDER_AUDIO_SAMPLE_RATE, 16, RECORDER_AUDIO_CHANNELS);
     }
     if (err == ESP_OK) {
         bsp_audio_set_volume(75U);
         muyu_tone_generate();
+        s_audio_power.suspend_at_ms = recorder_now_ms() + RECORDER_AUDIO_IDLE_MS;
         atomic_store_explicit(&s_audio_ready, true, memory_order_release);
         ESP_LOGI(TAG, "ES8311 audio ready at 16kHz/16-bit/mono");
     } else {
@@ -941,7 +1081,7 @@ void app_main(void)
         return;
     }
 
-    if (xTaskCreate(muyu_audio_task, "muyu_audio", 2560U, NULL, RECORDER_CAPTURE_PRIORITY,
+    if (xTaskCreate(muyu_audio_task, "muyu_audio", 4096U, NULL, RECORDER_CAPTURE_PRIORITY,
                     &s_muyu_audio_task_handle) != pdPASS) {
         ESP_LOGW(TAG, "Muyu audio task creation failed");
         s_muyu_audio_task_handle = NULL;

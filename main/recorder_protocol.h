@@ -56,9 +56,11 @@ typedef enum {
     RECORDER_RX_MUYU_WEEKLY,
     RECORDER_RX_NOTE_ACK,
     RECORDER_RX_KEYMAP_SET,
+    RECORDER_RX_VOICE_SET,
 } recorder_rx_cmd_t;
 
 typedef struct {
+    bool battery_available;
     uint8_t battery;
     uint16_t battery_mv;
     uint8_t buf_pct;
@@ -66,6 +68,7 @@ typedef struct {
     uint16_t session_id;
     uint32_t elapsed_ms;
     uint32_t dropped;
+    bool voice_enabled;
 } recorder_status_msg_t;
 
 typedef struct {
@@ -102,6 +105,9 @@ typedef struct {
             recorder_keymap_slot_t slot;
             recorder_slot_binding_t binding;
         } keymap_set;
+        struct {
+            bool enabled;
+        } voice_set;
     } data;
 } recorder_rx_message_t;
 
