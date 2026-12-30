@@ -5,16 +5,28 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val localProps = Properties().apply {
-    val f = rootProject.file("local.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+// Only explicitly requested personal builds may include a live Mac pairing key.
+val buildPersonal = providers.gradleProperty("passportPersonalBuild").orNull == "true"
+val phoneFields = mapOf(
+    "FEISHU_APP_ID" to "feishu.appId",
+    "FEISHU_APP_SECRET" to "feishu.appSecret",
+    "FEISHU_GROUP_WEBHOOK" to "feishu.groupWebhook",
+    "FEISHU_FLASH_GROUP_CHAT_ID" to "feishu.flashGroupChatId",
+    "FEISHU_PAIPAI_P2P_CHAT_ID" to "feishu.paipaiP2pChatId",
+    "BADGE_NFC_URL" to "badge.nfcUrl",
+    "WIFI_CHEER_SSID" to "wifi.cheerSsid"
+)
+
+fun readDefaults(file: File) = Properties().apply {
+    if (file.isFile) file.reader(Charsets.UTF_8).use { load(it) }
 }
-val feishuAppId = (localProps.getProperty("feishu.appId") ?: "").replace("\"", "\\\"")
-val feishuAppSecret = (localProps.getProperty("feishu.appSecret") ?: "").replace("\"", "\\\"")
-val feishuGroupWebhook = (localProps.getProperty("feishu.groupWebhook") ?: "").replace("\"", "\\\"")
-val feishuPaipaiP2pChatId = (localProps.getProperty("feishu.paipaiP2pChatId") ?: "").replace("\"", "\\\"")
-val badgeNfcUrl = (localProps.getProperty("badge.nfcUrl") ?: "").replace("\"", "\\\"")
-val wifiCheerSsid = (localProps.getProperty("wifi.cheerSsid") ?: "").replace("\"", "\\\"")
+
+fun stringLiteral(value: String): String {
+    require(value.none { it.isISOControl() }) { "Invalid control character in an Android default" }
+    return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+val localDefaults = readDefaults(rootProject.file("local.properties"))
 
 android {
     namespace = "com.folotoy.passportrecorder"
@@ -24,22 +36,57 @@ android {
         applicationId = "com.folotoy.passportrecorder"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "FEISHU_APP_ID", "\"$feishuAppId\"")
-        buildConfigField("String", "FEISHU_APP_SECRET", "\"$feishuAppSecret\"")
-        buildConfigField("String", "FEISHU_GROUP_WEBHOOK", "\"$feishuGroupWebhook\"")
-        buildConfigField("String", "FEISHU_PAIPAI_P2P_CHAT_ID", "\"$feishuPaipaiP2pChatId\"")
-        buildConfigField("String", "BADGE_NFC_URL", "\"$badgeNfcUrl\"")
-        buildConfigField("String", "WIFI_CHEER_SSID", "\"$wifiCheerSsid\"")
+        phoneFields.keys.forEach { buildConfigField("String", it, "\"\"") }
+        buildConfigField("String", "BRIDGE_PAIRING_KEY", "\"\"")
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
     buildTypes {
+        debug {
+            phoneFields.forEach { (field, property) ->
+                buildConfigField("String", field, stringLiteral(localDefaults.getProperty(property, "")))
+            }
+        }
+        if (buildPersonal) {
+            create("personal") {
+                // Keep the historical debug app ID and certificate to upgrade in place.
+                isDebuggable = false
+                signingConfig = signingConfigs.getByName("debug")
+                matchingFallbacks += "release"
+                versionNameSuffix = "-personal"
+                val home = System.getenv("AI_PASSPORT_HOME")?.takeIf { it.isNotBlank() }
+                    ?: File(System.getProperty("user.home"), ".ai-passport").path
+                val config = System.getenv("AI_PASSPORT_CONFIG")?.takeIf { it.isNotBlank() }
+                    ?.let { File(it) } ?: File(home, "config.properties")
+                val mac = readDefaults(config)
+                val pairingKey = mac.getProperty("bridge.pairingKey", "").trim()
+                // Read the entire route from one account. Never mix a different bot with the key.
+                phoneFields.forEach { (field, property) ->
+                    val value = if (property.startsWith("feishu.")) {
+                        mac.getProperty(property, "").trim().takeUnless { it.startsWith("<") }.orEmpty()
+                            .ifBlank { localDefaults.getProperty(property, "").trim() }
+                    } else localDefaults.getProperty(property, "")
+                    if (property in setOf("feishu.groupWebhook", "feishu.flashGroupChatId")) {
+                        require(value.isNotBlank()) { "Missing $property in the Mac bridge config" }
+                    }
+                    buildConfigField("String", field, stringLiteral(value))
+                }
+                buildConfigField("String", "BRIDGE_PAIRING_KEY", stringLiteral(pairingKey))
+            }
+        }
+        // Installable for local sharing. Use the release variant with your own signing key for publication.
+        create("share") {
+            applicationIdSuffix = ".share"
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

@@ -2,7 +2,6 @@ package com.folotoy.passportrecorder.feishu
 
 import android.content.Context
 import android.net.Uri
-import com.folotoy.passportrecorder.BuildConfig
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -15,14 +14,22 @@ import java.util.Base64
 import java.util.UUID
 
 data class FeishuConfig(
-    val appId: String = FeishuAuthManager.DEFAULT_APP_ID,
-    val appSecret: String = FeishuAuthManager.DEFAULT_APP_SECRET,
+    val appId: String = "",
+    val appSecret: String = "",
     val folderToken: String = "",
     val useLarkDomain: Boolean = false,
     val autoUploadEnabled: Boolean = true,
     val manualAccessToken: String = "",
-    val groupWebhook: String = FeishuAuthManager.DEFAULT_GROUP_WEBHOOK
+    val groupWebhook: String = "",
+    val flashGroupChatId: String = "",
+    val pairingKey: String = "",
+    val paipaiP2pChatId: String = ""
 ) {
+    override fun toString() = "FeishuConfig(redacted)"
+
+    val replyChatId: String get() = paipaiP2pChatId.ifBlank { flashGroupChatId }
+    val hasAppCredentials: Boolean get() = appId.isNotBlank() && appSecret.isNotBlank()
+
     val apiBaseUrl: String
         get() = if (useLarkDomain) "https://open.larksuite.com" else "https://open.feishu.cn"
 
@@ -43,7 +50,9 @@ data class FeishuTokenPayload(
     val accessToken: String,
     val refreshToken: String?,
     val expiresInSec: Long
-)
+) {
+    override fun toString() = "FeishuTokenPayload(redacted)"
+}
 
 /**
  * Manages Feishu/Lark OAuth 2.0 (v2) credentials, deep-link authorization callback,
@@ -53,81 +62,86 @@ class FeishuAuthManager(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadConfig(): FeishuConfig {
-        val savedAppId = prefs.getString(KEY_APP_ID, null)?.trim()
-        val savedAppSecret = prefs.getString(KEY_APP_SECRET, null)?.trim()
-        val effectiveAppId = if (savedAppId.isNullOrBlank()) {
-            DEFAULT_APP_ID
-        } else {
-            savedAppId
-        }
-        val effectiveAppSecret = if (savedAppSecret.isNullOrBlank()) {
-            DEFAULT_APP_SECRET
-        } else {
-            savedAppSecret
-        }
-        val savedWebhook = prefs.getString(KEY_GROUP_WEBHOOK, null)?.trim()
-        val effectiveWebhook = if (savedWebhook.isNullOrBlank()) DEFAULT_GROUP_WEBHOOK else savedWebhook
-        return FeishuConfig(
-            appId = effectiveAppId,
-            appSecret = effectiveAppSecret,
-            folderToken = prefs.getString(KEY_FOLDER_TOKEN, "").orEmpty().trim(),
-            useLarkDomain = prefs.getBoolean(KEY_USE_LARK, false),
+    private val secrets = FeishuSecrets(prefs)
+
+    fun loadConfig(): FeishuConfig = synchronized(configLock) { readConfig() }
+
+    private fun readConfig(): FeishuConfig {
+        val saved = FeishuConfig(
+            appId = prefs.getString(KEY_APP_ID, "").orEmpty().trim(),
+            appSecret = secrets.read(KEY_APP_SECRET).trim(),
+            folderToken = secrets.read(KEY_FOLDER_TOKEN).trim(),
+            useLarkDomain = prefs.getBoolean(KEY_USE_LARK, FeishuDefaults.bundled.useLarkDomain),
             autoUploadEnabled = prefs.getBoolean(KEY_AUTO_UPLOAD, true),
-            manualAccessToken = prefs.getString(KEY_MANUAL_TOKEN, "").orEmpty().trim(),
-            groupWebhook = effectiveWebhook
+            manualAccessToken = secrets.read(KEY_MANUAL_TOKEN).trim(),
+            groupWebhook = secrets.read(KEY_GROUP_WEBHOOK).trim(),
+            flashGroupChatId = prefs.getString(KEY_FLASH_GROUP, "").orEmpty().trim(),
+            pairingKey = secrets.read(KEY_PAIRING),
+            paipaiP2pChatId = prefs.getString(KEY_REPLY_CHAT, "").orEmpty().trim()
         )
+        val savedBridge = prefs.contains(KEY_PAIRING) || prefs.contains(KEY_FLASH_GROUP) ||
+            prefs.contains(KEY_REPLY_CHAT)
+        return FeishuDefaults.resolve(saved, savedBridge)
     }
 
-    fun saveConfig(config: FeishuConfig) {
-        prefs.edit()
+    fun saveConfig(config: FeishuConfig) = synchronized(configLock) {
+        val previous = readConfig()
+        val editor = prefs.edit()
             .putString(KEY_APP_ID, config.appId.trim())
-            .putString(KEY_APP_SECRET, config.appSecret.trim())
-            .putString(KEY_FOLDER_TOKEN, config.folderToken.trim())
             .putBoolean(KEY_USE_LARK, config.useLarkDomain)
             .putBoolean(KEY_AUTO_UPLOAD, config.autoUploadEnabled)
-            .putString(KEY_MANUAL_TOKEN, config.manualAccessToken.trim())
-            .putString(KEY_GROUP_WEBHOOK, config.groupWebhook.trim())
-            .apply()
+            .putString(KEY_FLASH_GROUP, config.flashGroupChatId.trim())
+            .putString(KEY_REPLY_CHAT, config.paipaiP2pChatId.trim())
+        secrets.put(editor, KEY_APP_SECRET, config.appSecret.trim())
+        secrets.put(editor, KEY_FOLDER_TOKEN, config.folderToken.trim())
+        secrets.put(editor, KEY_GROUP_WEBHOOK, config.groupWebhook.trim())
+        secrets.put(editor, KEY_PAIRING, config.pairingKey.trim())
+        val changedApp = previous.appId != config.appId.trim() || previous.useLarkDomain != config.useLarkDomain
+        if (changedApp) {
+            editor.remove(KEY_ACCESS_TOKEN).remove(KEY_REFRESH_TOKEN).remove(KEY_EXPIRES_AT)
+                .remove(KEY_GRANTED_SCOPE).remove(KEY_OAUTH_STATE).remove(KEY_PKCE_VERIFIER)
+        }
+        val token = if (changedApp && previous.manualAccessToken == config.manualAccessToken) "" else config.manualAccessToken
+        secrets.put(editor, KEY_MANUAL_TOKEN, token.trim())
+        editor.apply()
     }
 
-    fun clearTokens() {
+    fun clearTokens() = synchronized(configLock) {
         prefs.edit()
             .remove(KEY_ACCESS_TOKEN)
             .remove(KEY_REFRESH_TOKEN)
             .remove(KEY_EXPIRES_AT)
             .remove(KEY_GRANTED_SCOPE)
             .remove(KEY_MANUAL_TOKEN)
+            .remove(KEY_OAUTH_STATE)
+            .remove(KEY_PKCE_VERIFIER)
             .apply()
     }
 
-    fun currentAuthState(nowSec: Long = System.currentTimeMillis() / 1000L): FeishuAuthState {
-        val cfg = loadConfig()
-        val access = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty()
-        val refresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty()
+    fun currentAuthState(nowSec: Long = System.currentTimeMillis() / 1000L): FeishuAuthState = synchronized(configLock) {
+        val cfg = readConfig()
+        val access = secrets.read(KEY_ACCESS_TOKEN)
+        val refresh = secrets.read(KEY_REFRESH_TOKEN)
         val expiresAt = prefs.getLong(KEY_EXPIRES_AT, 0L)
         val grantedScope = prefs.getString(KEY_GRANTED_SCOPE, "").orEmpty()
 
         val authorized = cfg.manualAccessToken.isNotBlank() ||
             (access.isNotBlank() && (expiresAt > nowSec || refresh.isNotBlank()))
 
-        val hasTaskScope = grantedScope.contains("task:task:write")
-        val scopeTag = if (hasTaskScope) "妙记+待办" else "仅妙记(请点重新授权)"
-
         val detail = when {
             cfg.manualAccessToken.isNotBlank() ->
                 if (cfg.autoUploadEnabled) "Token ready · Auto-upload ON" else "Token ready · Manual upload"
             authorized && cfg.autoUploadEnabled ->
-                "已授权 ($scopeTag) · 自动上传开"
+                "妙记已授权 · 自动上传开"
             authorized ->
-                "已授权 ($scopeTag) · 手动上传"
+                "妙记已授权 · 手动上传"
             cfg.appId.isNotBlank() ->
-                "就绪 (${cfg.appId}) · 点击登录飞书"
+                "已配置应用 · 可授权妙记"
             else ->
                 "未配置"
         }
 
-        return FeishuAuthState(
+        FeishuAuthState(
             config = cfg,
             isAuthorized = authorized,
             hasRefreshToken = refresh.isNotBlank(),
@@ -140,17 +154,17 @@ class FeishuAuthManager(context: Context) {
     /**
      * Generates the Feishu/Lark OAuth 2.0 (PKCE S256) authorization URL and persists CSRF state + verifier.
      */
-    fun buildAuthorizeUrl(): String {
-        val cfg = loadConfig()
+    fun buildAuthorizeUrl(): String = synchronized(configLock) {
+        val cfg = readConfig()
         require(cfg.appId.isNotBlank()) { "Please enter Feishu App ID first" }
         val state = UUID.randomUUID().toString().replace("-", "").take(16)
         val verifier = generatePkceVerifier()
         val challenge = computePkceChallenge(verifier)
-        prefs.edit()
-            .putString(KEY_OAUTH_STATE, state)
-            .putString(KEY_PKCE_VERIFIER, verifier)
-            .apply()
-        return buildAuthorizeUrl(cfg.accountsBaseUrl, cfg.appId, state, challenge)
+        val editor = prefs.edit()
+        secrets.put(editor, KEY_OAUTH_STATE, state)
+        secrets.put(editor, KEY_PKCE_VERIFIER, verifier)
+        editor.apply()
+        buildAuthorizeUrl(cfg.accountsBaseUrl, cfg.appId, state, challenge)
     }
 
     /**
@@ -180,16 +194,17 @@ class FeishuAuthManager(context: Context) {
             throw IOException("Missing authorization code in callback")
         }
 
-        val expectedState = prefs.getString(KEY_OAUTH_STATE, null)
-        if (!expectedState.isNullOrBlank() && returnedState != expectedState) {
-            throw IOException("OAuth state mismatch; please retry authorization")
+        val (cfg, verifier) = synchronized(configLock) {
+            val expectedState = secrets.read(KEY_OAUTH_STATE)
+            if (expectedState.isBlank() || returnedState != expectedState) {
+                throw IOException("OAuth state mismatch; please retry authorization")
+            }
+            readConfig() to secrets.read(KEY_PKCE_VERIFIER)
         }
 
-        val cfg = loadConfig()
         if (cfg.appId.isBlank()) {
             throw IOException("Missing App ID")
         }
-        val verifier = prefs.getString(KEY_PKCE_VERIFIER, null)
 
         val body = JSONObject().apply {
             put("grant_type", "authorization_code")
@@ -205,8 +220,13 @@ class FeishuAuthManager(context: Context) {
         }
 
         val tokenPayload = postTokenRequest("${cfg.apiBaseUrl}/open-apis/authen/v2/oauth/token", body)
-        persistTokens(tokenPayload, grantedScope = OAUTH_SCOPE)
-        prefs.edit().remove(KEY_OAUTH_STATE).remove(KEY_PKCE_VERIFIER).apply()
+        synchronized(configLock) {
+            if (readConfig() != cfg || secrets.read(KEY_OAUTH_STATE) != returnedState) {
+                throw IOException("Feishu authorization changed. Please retry.")
+            }
+            persistTokens(tokenPayload, grantedScope = OAUTH_SCOPE)
+            prefs.edit().remove(KEY_OAUTH_STATE).remove(KEY_PKCE_VERIFIER).apply()
+        }
         return currentAuthState()
     }
 
@@ -215,18 +235,14 @@ class FeishuAuthManager(context: Context) {
      * Must be called off the main thread.
      */
     @Throws(IOException::class)
-    fun getValidAccessToken(nowSec: Long = System.currentTimeMillis() / 1000L): String {
-        val cfg = loadConfig()
-        if (cfg.manualAccessToken.isNotBlank()) {
-            return cfg.manualAccessToken
-        }
-
-        val access = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty()
-        val refresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty()
-        val expiresAt = prefs.getLong(KEY_EXPIRES_AT, 0L)
-
-        if (access.isNotBlank() && expiresAt - REFRESH_MARGIN_SEC > nowSec) {
-            return access
+    fun getValidAccessToken(cfg: FeishuConfig, nowSec: Long = System.currentTimeMillis() / 1000L): String {
+        val refresh = synchronized(configLock) {
+            if (readConfig() != cfg) throw IOException("Feishu configuration changed. Please retry.")
+            if (cfg.manualAccessToken.isNotBlank()) return cfg.manualAccessToken
+            val access = secrets.read(KEY_ACCESS_TOKEN)
+            val expiresAt = prefs.getLong(KEY_EXPIRES_AT, 0L)
+            if (access.isNotBlank() && expiresAt - REFRESH_MARGIN_SEC > nowSec) return access
+            secrets.read(KEY_REFRESH_TOKEN)
         }
 
         if (refresh.isBlank()) {
@@ -246,18 +262,22 @@ class FeishuAuthManager(context: Context) {
         }
 
         val refreshed = postTokenRequest("${cfg.apiBaseUrl}/open-apis/authen/v2/oauth/token", body)
-        persistTokens(refreshed)
+        synchronized(configLock) {
+            if (readConfig() != cfg || secrets.read(KEY_REFRESH_TOKEN) != refresh) {
+                throw IOException("Feishu authorization changed. Please retry.")
+            }
+            persistTokens(refreshed)
+        }
         return refreshed.accessToken
     }
 
     private fun persistTokens(payload: FeishuTokenPayload, grantedScope: String? = null) {
         val nowSec = System.currentTimeMillis() / 1000L
         val expiresAt = nowSec + payload.expiresInSec.coerceAtLeast(60L)
-        val editor = prefs.edit()
-            .putString(KEY_ACCESS_TOKEN, payload.accessToken)
-            .putLong(KEY_EXPIRES_AT, expiresAt)
+        val editor = prefs.edit().putLong(KEY_EXPIRES_AT, expiresAt)
+        secrets.put(editor, KEY_ACCESS_TOKEN, payload.accessToken)
         if (!payload.refreshToken.isNullOrBlank()) {
-            editor.putString(KEY_REFRESH_TOKEN, payload.refreshToken)
+            secrets.put(editor, KEY_REFRESH_TOKEN, payload.refreshToken)
         }
         if (!grantedScope.isNullOrBlank()) {
             editor.putString(KEY_GRANTED_SCOPE, grantedScope)
@@ -269,6 +289,7 @@ class FeishuAuthManager(context: Context) {
     private fun postTokenRequest(urlStr: String, body: JSONObject): FeishuTokenPayload {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             connectTimeout = 15_000
             readTimeout = 20_000
             doOutput = true
@@ -282,7 +303,7 @@ class FeishuAuthManager(context: Context) {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val respText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
-                throw IOException("Feishu OAuth HTTP $code: ${respText.take(240)}")
+                throw IOException("Feishu OAuth HTTP $code")
             }
             return parseTokenResponse(respText)
         } finally {
@@ -291,9 +312,10 @@ class FeishuAuthManager(context: Context) {
     }
 
     companion object {
-        val DEFAULT_APP_ID: String = BuildConfig.FEISHU_APP_ID
-        val DEFAULT_APP_SECRET: String = BuildConfig.FEISHU_APP_SECRET
-        val DEFAULT_GROUP_WEBHOOK: String = BuildConfig.FEISHU_GROUP_WEBHOOK
+        // Tasks and Minutes use different manager instances. Snapshot credentials and region
+        // together, then release the lock before I/O and reject stale network responses.
+        private val configLock = Any()
+
         const val LOOPBACK_PORT = 18421
         const val REDIRECT_URI = "http://127.0.0.1:$LOOPBACK_PORT/callback"
         const val OAUTH_SCOPE = "drive:file:upload minutes:minutes.upload:write task:task:writeonly"
@@ -305,6 +327,9 @@ class FeishuAuthManager(context: Context) {
         private const val KEY_USE_LARK = "use_lark"
         private const val KEY_AUTO_UPLOAD = "auto_upload"
         private const val KEY_MANUAL_TOKEN = "manual_access_token"
+        private const val KEY_FLASH_GROUP = "feishu.flashGroupChatId"
+        private const val KEY_REPLY_CHAT = "feishu.paipaiP2pChatId"
+        private const val KEY_PAIRING = "bridge.pairingKey"
         private const val KEY_GROUP_WEBHOOK = "group_webhook"
         private const val KEY_ACCESS_TOKEN = "access_token"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
@@ -352,8 +377,7 @@ class FeishuAuthManager(context: Context) {
                 ?: throw IOException("Invalid JSON from Feishu OAuth endpoint")
             val code = obj.optInt("code", 0)
             if (code != 0) {
-                val msg = obj.optString("error_description", obj.optString("msg", "OAuth error $code"))
-                throw IOException("Feishu OAuth failed ($code): $msg")
+                throw IOException("Feishu OAuth failed ($code)")
             }
             // Support both v2 top-level fields and v1 `data` wrapper.
             val container = obj.optJSONObject("data") ?: obj

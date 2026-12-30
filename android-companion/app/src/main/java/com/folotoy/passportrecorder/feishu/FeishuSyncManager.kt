@@ -2,7 +2,6 @@ package com.folotoy.passportrecorder.feishu
 
 import android.content.Context
 import android.net.Uri
-import android.util.Log
 import com.folotoy.passportrecorder.storage.RecordingItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -159,7 +158,7 @@ class FeishuSyncManager private constructor(private val appContext: Context) {
         var tempFile: File? = null
         try {
             val cfg = authManager.loadConfig()
-            val token = authManager.getValidAccessToken()
+            val token = authManager.getValidAccessToken(cfg)
             _authState.value = authManager.currentAuthState()
 
             val localCopy = copyUriToTempFile(item.uri, item.displayName)
@@ -183,14 +182,12 @@ class FeishuSyncManager private constructor(private val appContext: Context) {
                     updatedAtMs = System.currentTimeMillis()
                 )
             )
-            Log.i(TAG, "Uploaded ${item.displayName} to Feishu Minutes: ${res.minuteUrl}")
         } catch (e: Exception) {
-            Log.e(TAG, "Feishu Minutes upload failed for ${item.displayName}", e)
             updateRecord(
                 FeishuSyncRecord(
                     displayName = item.displayName,
                     status = FeishuSyncStatus.FAILED,
-                    errorMessage = e.message ?: "Upload failed",
+                    errorMessage = "上传失败，请检查网络和飞书授权",
                     updatedAtMs = System.currentTimeMillis()
                 )
             )

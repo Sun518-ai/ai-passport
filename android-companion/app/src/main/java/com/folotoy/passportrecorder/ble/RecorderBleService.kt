@@ -88,6 +88,8 @@ data class RecorderUiState(
     val isSecured: Boolean = false,
     val batteryPercent: Int? = null,
     val batteryMv: Int? = null,
+    val voiceEnabled: Boolean = false,
+    val voiceSyncFailed: Boolean = false,
     val wifiConnected: Boolean = false,
     val currentWifiSsid: String? = null,
     val negotiatedMtu: Int = 23,
@@ -100,7 +102,14 @@ data class RecorderUiState(
     val lastSavedFileName: String? = null,
     val statusMessage: String = "Ready to connect",
     val recordings: List<RecordingItem> = emptyList()
-)
+) {
+    internal fun withDeviceStatus(msg: PassportProtocol.ControlMessage.DeviceStatus) = copy(
+        batteryPercent = if (msg.hasBatteryPercent) msg.batteryPercent else batteryPercent,
+        batteryMv = if (msg.hasBatteryMv) msg.batteryMv else batteryMv,
+        deviceName = msg.deviceName ?: deviceName,
+        isSecured = msg.secured ?: isSecured
+    )
+}
 
 /**
  * Foreground BLE service (`connectedDevice`) that maintains the Nordic UART dual-channel
@@ -122,12 +131,22 @@ class RecorderBleService : Service() {
 
     private lateinit var repository: RecordingsRepository
     private var bluetoothAdapter: BluetoothAdapter? = null
+    @Volatile
     private var bluetoothGatt: BluetoothGatt? = null
     private var controlRxChar: BluetoothGattCharacteristic? = null
     private var controlTxChar: BluetoothGattCharacteristic? = null
     private var audioTxChar: BluetoothGattCharacteristic? = null
     private var audioRxChar: BluetoothGattCharacteristic? = null
     private var speakerStreamJob: Job? = null
+    private var voiceSync: VoiceSync? = null
+    private var voiceSyncJob: Job? = null
+    private var cheerJob: Job? = null
+    private var pendingCheer = false
+    private val linkPriority = AudioLinkPriority<BluetoothGatt> { gatt, high ->
+        val priority = if (high) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED
+        gatt === bluetoothGatt && hasConnectPermission() &&
+            runCatching { gatt.requestConnectionPriority(priority) }.getOrDefault(false)
+    }
 
     private val lineAccumulator = PassportProtocol.LineAccumulator()
     private val writerLock = Any()
@@ -235,6 +254,7 @@ class RecorderBleService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        loadVoicePreference(this)
         activeInstance = this
         repository = RecordingsRepository(applicationContext)
         val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -330,6 +350,32 @@ class RecorderBleService : Service() {
         startBleScan()
     }
 
+    @Synchronized
+    private fun detachGatt(gatt: BluetoothGatt) {
+        if (bluetoothGatt !== gatt) return
+        bluetoothGatt = null
+        linkPriority.disconnected(gatt)
+        clearVoiceSession()
+        controlRxChar = null
+        controlTxChar = null
+        audioTxChar = null
+        audioRxChar = null
+        lineAccumulator.reset()
+        _uiState.update { it.copy(batteryPercent = null, batteryMv = null) }
+    }
+
+    private fun clearVoiceSession() {
+        voiceSync = null
+        voiceSyncJob?.cancel()
+        voiceSyncJob = null
+        cheerJob?.cancel()
+        cheerJob = null
+        pendingCheer = false
+        speakerStreamJob?.cancel()
+        speakerStreamJob = null
+        _uiState.update { it.copy(voiceSyncFailed = false) }
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnect(userInitiated: Boolean = true) {
         userRequestedDisconnect = userInitiated
@@ -337,11 +383,7 @@ class RecorderBleService : Service() {
         stopScan()
 
         val gatt = bluetoothGatt
-        bluetoothGatt = null
-        controlRxChar = null
-        controlTxChar = null
-        audioTxChar = null
-        lineAccumulator.reset()
+        if (gatt != null) detachGatt(gatt)
 
         if (gatt != null && hasConnectPermission()) {
             runCatching {
@@ -473,10 +515,12 @@ class RecorderBleService : Service() {
         stopScan()
 
         bluetoothGatt?.let { existing ->
+            detachGatt(existing)
             runCatching {
                 existing.disconnect()
                 existing.close()
             }
+            finalizeActiveRecording(sendAck = false, reason = "ble_disconnect")
         }
 
         val name = device.name ?: "AI Passport"
@@ -506,6 +550,7 @@ class RecorderBleService : Service() {
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (gatt !== bluetoothGatt) return
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 reconnectJob?.cancel()
                 val bonded = gatt.device.bondState == BluetoothDevice.BOND_BONDED
@@ -520,21 +565,15 @@ class RecorderBleService : Service() {
                 }
                 updateForegroundNotification()
 
-                gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                linkPriority.connected(gatt)
                 if (!gatt.requestMtu(PassportProtocol.TARGET_MTU)) {
                     gatt.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.w(TAG, "GATT disconnected (status=$status, userInitiated=$userRequestedDisconnect)")
                 val disconnectedDevice = gatt.device
+                detachGatt(gatt)
                 runCatching { gatt.close() }
-                if (bluetoothGatt == gatt) {
-                    bluetoothGatt = null
-                }
-                controlRxChar = null
-                controlTxChar = null
-                audioTxChar = null
-                lineAccumulator.reset()
 
                 // Safely finalize any in-progress recording so the WAV header is always valid!
                 finalizeActiveRecording(sendAck = false, reason = "ble_disconnect")
@@ -562,6 +601,7 @@ class RecorderBleService : Service() {
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (gatt !== bluetoothGatt) return
             Log.i(TAG, "MTU changed: mtu=$mtu status=$status")
             _uiState.update { it.copy(negotiatedMtu = mtu) }
             gatt.discoverServices()
@@ -569,6 +609,7 @@ class RecorderBleService : Service() {
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (gatt !== bluetoothGatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Service discovery failed: status=$status")
                 updateStatus("Service discovery failed ($status)")
@@ -603,6 +644,7 @@ class RecorderBleService : Service() {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
+            if (gatt !== bluetoothGatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "CCCD write failed for ${descriptor.characteristic.uuid}: status=$status")
                 if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
@@ -647,7 +689,7 @@ class RecorderBleService : Service() {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleCharacteristicNotification(characteristic.uuid, value)
+            handleCharacteristicNotification(gatt, characteristic.uuid, value)
         }
 
         // Legacy API 26–32 callback
@@ -659,13 +701,15 @@ class RecorderBleService : Service() {
         ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 val value = characteristic.value ?: return
-                handleCharacteristicNotification(characteristic.uuid, value.copyOf())
+                handleCharacteristicNotification(gatt, characteristic.uuid, value.copyOf())
             }
         }
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     private fun onAllChannelsReady(gatt: BluetoothGatt) {
+        if (gatt !== bluetoothGatt) return
         // Request 2M PHY for higher throughput and lower radio airtime when supported.
         if (bluetoothAdapter?.isLe2MPhySupported == true) {
             runCatching {
@@ -677,6 +721,8 @@ class RecorderBleService : Service() {
             }
         }
 
+        sendTimeSync()
+        syncVoicePreference()
         val bonded = gatt.device.bondState == BluetoothDevice.BOND_BONDED
         _uiState.update {
             it.copy(
@@ -688,8 +734,6 @@ class RecorderBleService : Service() {
         }
         updateForegroundNotification()
 
-        // Send initial wall-clock time sync and declarative button keymap to device.
-        sendTimeSync()
         syncKeymapToDevice()
 
         // If already connected to 'coast' Wi-Fi, trigger the cheer greeting once.
@@ -702,6 +746,67 @@ class RecorderBleService : Service() {
         if (isTargetCheerSsid(currentSsid)) {
             isOnCoastWifi = true
             maybeTriggerCoastCheer(force = false, reason = "Connected to '$TARGET_CHEER_WIFI_SSID'")
+        }
+    }
+
+    @Synchronized
+    private fun syncVoicePreference() {
+        clearVoiceSession()
+        val gatt = bluetoothGatt ?: return
+        val sync = VoiceSync(_uiState.value.voiceEnabled)
+        voiceSync = sync
+        val payload = PassportProtocol.buildVoiceSetting(sync.enabled)
+        voiceSyncJob = serviceScope.launch(ioDispatcher) {
+            // A write without response may be busy or lost. Only a matching status confirms it.
+            for (waitMs in longArrayOf(0L, 80L, 350L, 750L, 1500L)) {
+                delay(waitMs)
+                synchronized(this@RecorderBleService) {
+                    if (gatt !== bluetoothGatt || voiceSync !== sync) return@launch
+                    if (!sync.confirmed && writeControlRx(payload)) sync.written()
+                }
+            }
+            delay(500L)
+            synchronized(this@RecorderBleService) {
+                if (gatt !== bluetoothGatt || voiceSync !== sync) return@launch
+                sync.finish()
+                _uiState.update { it.copy(voiceSyncFailed = !sync.confirmed) }
+                dispatchPendingCheer(sync)
+                pendingCheer = false
+            }
+        }
+    }
+
+    @Synchronized
+    private fun onVoiceStatus(gatt: BluetoothGatt, status: PassportProtocol.ControlMessage.DeviceStatus) {
+        if (gatt !== bluetoothGatt) return
+        val sync = voiceSync ?: return
+        sync.onStatus(status)
+        if (sync.finished) _uiState.update { it.copy(voiceSyncFailed = !sync.confirmed) }
+        dispatchPendingCheer(sync)
+    }
+
+    @Synchronized
+    private fun requestCheer(): Boolean {
+        val sync = voiceSync ?: return false
+        if (sync.finished && !sync.canSendCheer) return false
+        pendingCheer = true
+        dispatchPendingCheer(sync)
+        return true
+    }
+
+    private fun dispatchPendingCheer(sync: VoiceSync) {
+        if (!pendingCheer || !sync.canSendCheer) return
+        pendingCheer = false
+        cheerJob?.cancel()
+        cheerJob = serviceScope.launch(ioDispatcher) {
+            val payload = PassportProtocol.buildCheerTrigger(5000)
+            repeat(4) {
+                synchronized(this@RecorderBleService) {
+                    if (voiceSync !== sync || !sync.canSendCheer) return@launch
+                    if (writeControlRx(payload)) return@launch
+                }
+                delay(60L)
+            }
         }
     }
 
@@ -752,13 +857,21 @@ class RecorderBleService : Service() {
         return writeControlRx(PassportProtocol.buildKeymapReset())
     }
 
-    @SuppressLint("MissingPermission")
-    fun streamAudioToDevice(adpcmBytes: ByteArray): Boolean {
+    @Synchronized
+    private fun currentVoicePlayback(): VoiceSync? = voiceSync?.takeIf {
+        it.canStream && _uiState.value.voiceEnabled && audioRxChar != null && hasConnectPermission()
+    }
+
+    @Synchronized
+    private fun streamAudioToDevice(sync: VoiceSync, adpcmBytes: ByteArray): Boolean {
+        if (currentVoicePlayback() !== sync) return false
         val gatt = bluetoothGatt ?: return false
         val rx = audioRxChar ?: return false
         if (!hasConnectPermission() || adpcmBytes.size < ImaAdpcmDecoder.FRAME_BYTES) return false
 
         val totalFrames = adpcmBytes.size / ImaAdpcmDecoder.FRAME_BYTES
+        val owner = Any()
+        if (!linkPriority.startSpeaker(gatt, owner)) return false
         speakerStreamJob?.cancel()
         speakerStreamJob = serviceScope.launch(ioDispatcher) {
             Log.i(TAG, "Streaming $totalFrames IMA-ADPCM frames (${adpcmBytes.size} B) to device speaker")
@@ -768,10 +881,10 @@ class RecorderBleService : Service() {
                 if (!isActive) break
                 val start = i * ImaAdpcmDecoder.FRAME_BYTES
                 val frame = adpcmBytes.copyOfRange(start, start + ImaAdpcmDecoder.FRAME_BYTES)
-                val ok = writeAudioRxFrame(gatt, rx, frame)
+                val ok = writeAudioRxFrame(sync, gatt, rx, frame)
                 if (!ok) {
                     delay(8L)
-                    writeAudioRxFrame(gatt, rx, frame)
+                    writeAudioRxFrame(sync, gatt, rx, frame)
                 }
                 // Prefill 10 frames quickly into ESP32-C3's 32-frame jitter buffer (~10-frame cushion),
                 // then pace at exact 25.0 ms/frame against a monotonic wall clock so the ring buffer
@@ -796,16 +909,21 @@ class RecorderBleService : Service() {
                 }
             }
             Log.i(TAG, "Finished streaming $totalFrames audio frames to device speaker")
+        }.also { job ->
+            job.invokeOnCompletion { linkPriority.finishSpeaker(gatt, owner) }
         }
         return true
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     private fun writeAudioRxFrame(
+        sync: VoiceSync,
         gatt: BluetoothGatt,
         rx: BluetoothGattCharacteristic,
         frame: ByteArray
     ): Boolean {
+        if (gatt !== bluetoothGatt || sync !== voiceSync || !sync.canStream) return false
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 gatt.writeCharacteristic(
@@ -824,13 +942,7 @@ class RecorderBleService : Service() {
         }.getOrDefault(false)
     }
 
-    fun triggerCheerNow(): Boolean {
-        val sent = writeControlRx(PassportProtocol.buildCheerTrigger(5000))
-        if (sent) {
-            updateStatus("Sent cheer: 爸爸加油!")
-        }
-        return sent
-    }
+    fun triggerCheerNow(): Boolean = requestCheer()
 
     fun triggerMuyuWeeklyReport(report: WeeklyMuyuReport): Boolean {
         val payload = PassportProtocol.buildMuyuWeekly(
@@ -904,9 +1016,9 @@ class RecorderBleService : Service() {
         if (!force && lastCoastCheerMonoMs != 0L && (now - lastCoastCheerMonoMs) < COAST_CHEER_COOLDOWN_MS) {
             return
         }
-        if (writeControlRx(PassportProtocol.buildCheerTrigger(5000))) {
+        if (requestCheer()) {
             lastCoastCheerMonoMs = now
-            updateStatus("$reason · Sent 爸爸加油!")
+            updateStatus("$reason · Requested 爸爸加油")
         }
     }
 
@@ -949,6 +1061,7 @@ class RecorderBleService : Service() {
     }
 
     @SuppressLint("MissingPermission")
+    @Synchronized
     private fun writeControlRx(payload: ByteArray): Boolean {
         val gatt = bluetoothGatt ?: return false
         val rx = controlRxChar ?: return false
@@ -960,16 +1073,18 @@ class RecorderBleService : Service() {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         }
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(rx, payload, writeType) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            rx.writeType = writeType
-            @Suppress("DEPRECATION")
-            rx.value = payload
-            @Suppress("DEPRECATION")
-            gatt.writeCharacteristic(rx)
-        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(rx, payload, writeType) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                rx.writeType = writeType
+                @Suppress("DEPRECATION")
+                rx.value = payload
+                @Suppress("DEPRECATION")
+                gatt.writeCharacteristic(rx)
+            }
+        }.getOrDefault(false)
     }
 
     private fun sendTimeSync() {
@@ -997,29 +1112,32 @@ class RecorderBleService : Service() {
         }
     }
 
-    private fun handleCharacteristicNotification(uuid: java.util.UUID, data: ByteArray) {
+    private fun handleCharacteristicNotification(gatt: BluetoothGatt, uuid: java.util.UUID, data: ByteArray) {
         when (uuid) {
             PassportProtocol.CONTROL_TX_UUID -> {
                 serviceScope.launch(ioDispatcher) {
+                    if (gatt !== bluetoothGatt) return@launch
                     val lines = lineAccumulator.feed(data)
                     for (line in lines) {
                         val msg = PassportProtocol.parseControlLine(line) ?: continue
-                        handleControlMessage(msg)
+                        if (gatt !== bluetoothGatt) return@launch
+                        handleControlMessage(gatt, msg)
                     }
                 }
             }
 
             PassportProtocol.AUDIO_TX_UUID -> {
                 serviceScope.launch(ioDispatcher) {
-                    handleAudioPacket(data)
+                    if (gatt === bluetoothGatt) handleAudioPacket(gatt, data)
                 }
             }
         }
     }
 
-    private fun handleControlMessage(msg: PassportProtocol.ControlMessage) {
+    private fun handleControlMessage(gatt: BluetoothGatt, msg: PassportProtocol.ControlMessage) {
         when (msg) {
             is PassportProtocol.ControlMessage.RecStart -> {
+                linkPriority.setRecording(gatt, true)
                 // If an earlier session wasn't closed cleanly, finalize it first.
                 if (activeWriter != null) {
                     finalizeActiveRecording(sendAck = false, reason = "superseded")
@@ -1029,6 +1147,7 @@ class RecorderBleService : Service() {
 
             is PassportProtocol.ControlMessage.RecPause -> {
                 if (_uiState.value.recordingPhase == RecordingPhase.RECORDING) {
+                    linkPriority.setRecording(gatt, false)
                     recordingAccumulatedMs += (android.os.SystemClock.elapsedRealtime() - recordingResumeMonoMs)
                     stopElapsedTimer()
                     _uiState.update {
@@ -1044,6 +1163,7 @@ class RecorderBleService : Service() {
 
             is PassportProtocol.ControlMessage.RecResume -> {
                 if (_uiState.value.recordingPhase == RecordingPhase.PAUSED) {
+                    linkPriority.setRecording(gatt, true)
                     recordingResumeMonoMs = android.os.SystemClock.elapsedRealtime()
                     startElapsedTimer()
                     _uiState.update {
@@ -1066,18 +1186,18 @@ class RecorderBleService : Service() {
             }
 
             is PassportProtocol.ControlMessage.RecStop -> {
+                linkPriority.setRecording(gatt, false)
                 finalizeActiveRecording(sendAck = true, reason = msg.reason.ifBlank { "normal" })
             }
 
             is PassportProtocol.ControlMessage.DeviceStatus -> {
-                _uiState.update { state ->
-                    state.copy(
-                        batteryPercent = msg.batteryPercent ?: state.batteryPercent,
-                        batteryMv = msg.batteryMv ?: state.batteryMv,
-                        deviceName = msg.deviceName ?: state.deviceName,
-                        isSecured = msg.secured ?: state.isSecured
-                    )
+                onVoiceStatus(gatt, msg)
+                // A status snapshot can recover the priority after a missed control message.
+                when (msg.state) {
+                    "recording" -> linkPriority.setRecording(gatt, true)
+                    "ready", "paused", "error", "offline", "pairing" -> linkPriority.setRecording(gatt, false)
                 }
+                _uiState.update { if (gatt === bluetoothGatt) it.withDeviceStatus(msg) else it }
                 updateForegroundNotification()
             }
 
@@ -1126,7 +1246,7 @@ class RecorderBleService : Service() {
                 droppedFrames = 0,
                 bookmarkCount = 0,
                 statusMessage = if (mode == "task") {
-                    "语音闪念中（松手/按键结束创建飞书待办）…"
+                    "语音闪念录制中，结束后发送给 Codex…"
                 } else {
                     "Recording session #$sessionId…"
                 }
@@ -1135,12 +1255,14 @@ class RecorderBleService : Service() {
         updateForegroundNotification()
     }
 
-    private fun handleAudioPacket(raw: ByteArray) {
+    private fun handleAudioPacket(gatt: BluetoothGatt, raw: ByteArray) {
         val frame = ImaAdpcmDecoder.parseFrame(raw) ?: return
 
         val result = synchronized(writerLock) {
+            if (gatt !== bluetoothGatt) return
             // Auto-open writer if audio frames arrive before rec/start (defensive recovery).
             if (activeWriter == null) {
+                linkPriority.setRecording(gatt, true)
                 startRecordingSession(frame.sessionId, ImaAdpcmDecoder.SAMPLE_RATE_HZ)
             }
             activeWriter?.writeFrame(frame)
@@ -1424,6 +1546,7 @@ class RecorderBleService : Service() {
         private const val TAG = "RecorderBleService"
         private const val PREFS_NAME = "passport_ble_prefs"
         private const val KEY_LAST_ADDRESS = "last_device_address"
+        private const val KEY_VOICE_ENABLED = "voice_enabled"
         private const val NOTIFICATION_CHANNEL_ID = "passport_ble_recorder"
         private const val NOTIFICATION_ID = 1001
         private const val SCAN_TIMEOUT_MS = 15_000L
@@ -1446,8 +1569,29 @@ class RecorderBleService : Service() {
             return activeInstance?.sendNoteAckToDevice(ok, title, body, durationMs) == true
         }
 
-        fun pushAudioToDevice(adpcmBytes: ByteArray): Boolean {
-            return activeInstance?.streamAudioToDevice(adpcmBytes) == true
+        fun loadVoicePreference(context: Context) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(KEY_VOICE_ENABLED, false)
+            _uiState.update { it.copy(voiceEnabled = enabled) }
+        }
+
+        fun setVoiceEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_VOICE_ENABLED, enabled).apply()
+            _uiState.update { it.copy(voiceEnabled = enabled) }
+            activeInstance?.let { service ->
+                synchronized(service) {
+                    if (service.voiceSync != null) service.syncVoicePreference()
+                }
+            }
+        }
+
+        /** Called on the result worker. Invalidate a pending download on mute or disconnect. */
+        fun pushResultAudioToDevice(load: (() -> Boolean) -> ByteArray?): Boolean {
+            val service = activeInstance ?: return false
+            val sync = service.currentVoicePlayback() ?: return false
+            val audio = load { service.currentVoicePlayback() === sync } ?: return false
+            return service.streamAudioToDevice(sync, audio)
         }
     }
 }

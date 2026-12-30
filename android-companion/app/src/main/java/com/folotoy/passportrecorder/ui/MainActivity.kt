@@ -47,9 +47,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
@@ -102,9 +104,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -120,9 +125,11 @@ import com.folotoy.passportrecorder.ble.KeymapStore
 import com.folotoy.passportrecorder.ble.RecorderBleService
 import com.folotoy.passportrecorder.ble.RecorderUiState
 import com.folotoy.passportrecorder.ble.RecordingPhase
+import com.folotoy.passportrecorder.feishu.PassportBridge
 import com.folotoy.passportrecorder.feishu.FeishuAuthManager
 import com.folotoy.passportrecorder.feishu.FeishuAuthState
 import com.folotoy.passportrecorder.feishu.FeishuConfig
+import com.folotoy.passportrecorder.feishu.FeishuDefaults
 import com.folotoy.passportrecorder.feishu.FeishuSyncManager
 import com.folotoy.passportrecorder.feishu.FeishuSyncRecord
 import com.folotoy.passportrecorder.feishu.FeishuSyncStatus
@@ -134,6 +141,12 @@ import com.folotoy.passportrecorder.muyu.MuyuUiState
 import com.folotoy.passportrecorder.storage.RecordingItem
 import com.folotoy.passportrecorder.storage.RecordingsRepository
 import java.util.Locale
+
+internal fun scanPermissions(sdk: Int): List<String> = if (sdk >= Build.VERSION_CODES.S) {
+    listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+} else {
+    listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -163,6 +176,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val optionalPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { bleService?.refreshRecordings() }
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val localBinder = service as? RecorderBleService.LocalBinder
@@ -179,6 +196,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        RecorderBleService.loadVoicePreference(this)
         feishuSyncManager = FeishuSyncManager.getInstance(applicationContext)
         feishuTaskManager = FeishuTaskManager.getInstance(applicationContext)
         keymapStore = KeymapStore(applicationContext)
@@ -230,14 +248,20 @@ class MainActivity : ComponentActivity() {
                     onStartNfcWrite = { startNfcBadgeWrite(nfcTargetUrl) },
                     onStopNfcWrite = { stopNfcReaderMode() },
                     onRequestPermissions = { requestMissingPermissions() },
+                    onRequestOptionalPermissions = { requestOptionalPermissions() },
                     onOpenBatterySettings = { openBatteryOptimizationSettings() },
                     onScanOrConnect = { handleScanOrConnect() },
                     onDisconnect = { handleDisconnect() },
+                    onVoiceEnabledChange = { RecorderBleService.setVoiceEnabled(this, it) },
                     onTestCheer = {
                         val ok = bleService?.triggerCheerNow() == true
                         Toast.makeText(
                             this,
-                            if (ok) "已推送「爸爸加油」到设备 (5s)" else "请先连接 AI Passport 蓝牙",
+                            when {
+                                ok -> "已请求显示「爸爸加油」图片（5 秒）"
+                                uiState.voiceSyncFailed -> "工牌未确认播报设置，请更新固件或重连"
+                                else -> "请先连接 AI Passport 蓝牙"
+                            },
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -256,19 +280,17 @@ class MainActivity : ComponentActivity() {
                             if (sentToDevice) {
                                 "已发送周一木鱼彩蛋到手机通知 + 设备屏幕！"
                             } else {
-                                "已发送手机通知（连接设备蓝牙后可同步亮屏响铃）"
+                                "已发送手机通知（连接设备蓝牙后可同步显示）"
                             },
                             Toast.LENGTH_SHORT
                         ).show()
                     },
-                    onQuickFeishuLogin = { startFeishuOAuth() },
                     onSaveFeishuConfig = { cfg ->
-                        feishuSyncManager.saveConfig(cfg)
-                        Toast.makeText(this, "飞书配置已保存", Toast.LENGTH_SHORT).show()
+                        val ok = saveFeishuSettings(cfg)
+                        if (ok) Toast.makeText(this, "已保存到本机", Toast.LENGTH_SHORT).show()
                     },
                     onStartFeishuOAuthWithConfig = { cfg ->
-                        feishuSyncManager.saveConfig(cfg)
-                        startFeishuOAuth()
+                        if (saveFeishuSettings(cfg)) startFeishuOAuth()
                     },
                     onClearFeishuAuth = {
                         feishuSyncManager.clearAuth()
@@ -277,10 +299,6 @@ class MainActivity : ComponentActivity() {
                     onCopyFeishuRedirectUri = {
                         copyToClipboard("Feishu Redirect URI", FeishuAuthManager.REDIRECT_URI)
                         Toast.makeText(this, "已复制: ${FeishuAuthManager.REDIRECT_URI}", Toast.LENGTH_SHORT).show()
-                    },
-                    onToggleFeishuAutoUpload = { enabled ->
-                        val cfg = feishuAuthState.config.copy(autoUploadEnabled = enabled)
-                        feishuSyncManager.saveConfig(cfg)
                     },
                     onUploadToFeishu = { item ->
                         if (!feishuAuthState.isAuthorized) {
@@ -291,17 +309,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onRetryVoiceTask = { feishuTaskManager.retryLast() },
-                    onTestCreateTask = {
-                        feishuTaskManager.createTestTask { res ->
-                            runOnUiThread {
-                                res.onSuccess {
-                                    Toast.makeText(this, "测试私聊已发送到飞书！", Toast.LENGTH_SHORT).show()
-                                }.onFailure { err ->
-                                    Toast.makeText(this, "发送失败: ${err.message}", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    },
+                    onSendTextTask = { feishuTaskManager.sendTextTask(it) },
                     onOpenMinuteUrl = { url -> openExternalUrl(url) },
                     keymapBindings = keymapBindings,
                     onUpdateKeymapSlot = { slot, binding ->
@@ -368,6 +376,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun saveFeishuSettings(config: FeishuConfig): Boolean {
+        return runCatching { feishuSyncManager.saveConfig(config) }.onFailure {
+            Toast.makeText(this, "无法安全保存，请检查系统密钥库后重试", Toast.LENGTH_LONG).show()
+        }.isSuccess
     }
 
     private fun startFeishuOAuth() {
@@ -498,27 +512,25 @@ class MainActivity : ComponentActivity() {
         stopPlayback()
     }
 
-    private fun requiredPermissions(): Array<String> {
-        val list = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            list.add(Manifest.permission.BLUETOOTH_SCAN)
-            list.add(Manifest.permission.BLUETOOTH_CONNECT)
-            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        } else {
-            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+    private fun requestOptionalPermissions() {
+        val optional = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list.add(Manifest.permission.POST_NOTIFICATIONS)
-            list.add(Manifest.permission.READ_MEDIA_AUDIO)
-        } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        return list.toTypedArray()
+        optionalPermissionLauncher.launch(optional.toTypedArray())
     }
 
     private fun refreshPermissionAndBatteryState() {
-        permissionsGranted = requiredPermissions().all { perm ->
+        permissionsGranted = scanPermissions(Build.VERSION.SDK_INT).all { perm ->
             ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
         }
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -526,7 +538,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestMissingPermissions() {
-        val missing = requiredPermissions().filter { perm ->
+        val missing = scanPermissions(Build.VERSION.SDK_INT).filter { perm ->
             ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
         }.toTypedArray()
         if (missing.isNotEmpty()) {
@@ -666,7 +678,7 @@ private enum class MainTab(val title: String) {
 }
 
 private enum class SecondaryPage(val title: String) {
-    FEISHU("飞书妙记同步"),
+    FEISHU("工牌任务与飞书"),
     KEYMAP("按键自定义"),
     NFC("NFC 电子工卡"),
     PERMISSIONS("权限与后台保活")
@@ -695,24 +707,24 @@ private fun PassportRecorderApp(
     onStartNfcWrite: () -> Unit,
     onStopNfcWrite: () -> Unit,
     onRequestPermissions: () -> Unit,
+    onRequestOptionalPermissions: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onScanOrConnect: () -> Unit,
     onDisconnect: () -> Unit,
+    onVoiceEnabledChange: (Boolean) -> Unit,
     onTestCheer: () -> Unit,
     onRefreshRecordings: () -> Unit,
     onTogglePlay: (RecordingItem) -> Unit,
     onShareRecording: (RecordingItem) -> Unit,
     onOpenInFiles: () -> Unit,
     onPreviewMondayMuyu: () -> Unit,
-    onQuickFeishuLogin: () -> Unit,
     onSaveFeishuConfig: (FeishuConfig) -> Unit,
     onStartFeishuOAuthWithConfig: (FeishuConfig) -> Unit,
     onClearFeishuAuth: () -> Unit,
     onCopyFeishuRedirectUri: () -> Unit,
-    onToggleFeishuAutoUpload: (Boolean) -> Unit,
     onUploadToFeishu: (RecordingItem) -> Unit,
     onRetryVoiceTask: () -> Unit,
-    onTestCreateTask: () -> Unit,
+    onSendTextTask: (String) -> Unit,
     onOpenMinuteUrl: (String) -> Unit,
     keymapBindings: Map<KeymapSlot, KeymapBinding>,
     onUpdateKeymapSlot: (KeymapSlot, KeymapBinding) -> Unit,
@@ -771,13 +783,10 @@ private fun PassportRecorderApp(
                 FeishuSettingsSubPage(
                     modifier = Modifier.padding(innerPadding),
                     authState = feishuAuthState,
-                    onQuickLogin = onQuickFeishuLogin,
                     onSaveConfig = onSaveFeishuConfig,
                     onStartOAuth = onStartFeishuOAuthWithConfig,
                     onClearAuth = onClearFeishuAuth,
                     onCopyRedirectUri = onCopyFeishuRedirectUri,
-                    onToggleAutoUpload = onToggleFeishuAutoUpload,
-                    onTestCreateTask = onTestCreateTask
                 )
             }
 
@@ -810,6 +819,7 @@ private fun PassportRecorderApp(
                     permissionsGranted = permissionsGranted,
                     ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                     onRequestPermissions = onRequestPermissions,
+                    onRequestOptionalPermissions = onRequestOptionalPermissions,
                     onOpenBatterySettings = onOpenBatterySettings
                 )
             }
@@ -918,6 +928,8 @@ private fun PassportRecorderApp(
                         item {
                             VoiceTaskFunCard(
                                 state = voiceTaskUiState,
+                                config = feishuAuthState.config,
+                                onSendText = onSendTextTask,
                                 onRetry = onRetryVoiceTask,
                                 onOpenTaskUrl = onOpenMinuteUrl,
                                 onOpenFeishuSettings = { onOpenSubPage(SecondaryPage.FEISHU) }
@@ -958,10 +970,18 @@ private fun PassportRecorderApp(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         item {
+                            VoicePlaybackCard(state, onVoiceEnabledChange)
+                        }
+
+                        item {
                             SettingsMenuRowCard(
                                 icon = if (feishuAuthState.isAuthorized) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
-                                title = "飞书妙记同步",
-                                subtitle = feishuAuthState.statusDetail,
+                                title = "工牌任务与飞书",
+                                subtitle = when {
+                                    PassportBridge.configError(feishuAuthState.config) != null -> "配置文字任务、工作流、语音闪念和妙记"
+                                    !feishuAuthState.config.hasAppCredentials -> "文字任务和工作流 · 在飞书查看回复"
+                                    else -> "已配置任务和回复会话 · 管理妙记授权"
+                                },
                                 onClick = { onOpenSubPage(SecondaryPage.FEISHU) }
                             )
                         }
@@ -989,9 +1009,9 @@ private fun PassportRecorderApp(
                                 icon = Icons.Rounded.Security,
                                 title = "权限与后台保活",
                                 subtitle = if (permissionsGranted && ignoringBatteryOptimizations) {
-                                    "全部就绪"
+                                    "蓝牙和后台保活已就绪"
                                 } else {
-                                    "待检查蓝牙/定位/通知或电池优化"
+                                    "待检查蓝牙权限或电池优化"
                                 },
                                 onClick = { onOpenSubPage(SecondaryPage.PERMISSIONS) }
                             )
@@ -999,6 +1019,37 @@ private fun PassportRecorderApp(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun VoicePlaybackCard(state: RecorderUiState, onEnabledChange: (Boolean) -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .toggleable(value = state.voiceEnabled, role = Role.Switch, onValueChange = onEnabledChange)
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("语音播报", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "控制工作流结果、Codex 回复和「爸爸加油」的声音。关闭后仍显示文字和图片，录音和手动敲木鱼不受影响。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (state.voiceSyncFailed) {
+                    Text(
+                        "工牌未确认设置，请更新固件或重连。旧固件静音时会跳过「爸爸加油」，文字卡和周报可能仍有提示音。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+            Switch(checked = state.voiceEnabled, onCheckedChange = null)
         }
     }
 }
@@ -1054,10 +1105,15 @@ private fun SettingsMenuRowCard(
 @Composable
 private fun VoiceTaskFunCard(
     state: VoiceTaskUiState,
+    config: FeishuConfig,
+    onSendText: (String) -> Unit,
     onRetry: () -> Unit,
     onOpenTaskUrl: (String) -> Unit,
     onOpenFeishuSettings: () -> Unit
 ) {
+    var draft by remember { mutableStateOf("") }
+    val configured = PassportBridge.configError(config) == null
+    val validText = PassportBridge.validTask(draft)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp)
@@ -1073,7 +1129,7 @@ private fun VoiceTaskFunCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "💬 语音闪念 → 工牌闪念群",
+                        text = "工作流与语音闪念",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1099,6 +1155,38 @@ private fun VoiceTaskFunCard(
                 }
             }
 
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                label = { Text("发给电脑上 Codex 的文字") },
+                minLines = 2,
+                maxLines = 5,
+                isError = draft.isNotBlank() && !validText,
+                supportingText = {
+                    Text(when {
+                        !configured -> "请先配置群机器人、目标群 ID 和配对密钥。"
+                        draft.isNotBlank() && !validText -> "请移除无效字符，并将正文控制在 4096 字节以内。"
+                        !config.hasAppCredentials -> "群成员可见正文。发送后请在飞书查看结果。"
+                        else -> "群成员可见正文。电脑的签名回复会显示在这里。"
+                    })
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (configured) {
+                Button(
+                    onClick = {
+                        if (PassportBridge.validTask(draft)) {
+                            onSendText(draft.trim())
+                            draft = ""
+                        }
+                    },
+                    enabled = validText,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("发送给 Codex") }
+            } else {
+                TextButton(onClick = onOpenFeishuSettings) { Text("配置工牌任务与飞书") }
+            }
+
             if (state.recentTasks.isNotEmpty()) {
                 HorizontalDivider()
                 state.recentTasks.take(3).forEach { task ->
@@ -1116,7 +1204,7 @@ private fun VoiceTaskFunCard(
                             )
                             if (!task.dueHint.isNullOrBlank()) {
                                 Text(
-                                    text = "截止：${task.dueHint}",
+                                    text = task.dueHint,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -1132,10 +1220,6 @@ private fun VoiceTaskFunCard(
                             }
                         }
                     }
-                }
-            } else {
-                TextButton(onClick = onOpenFeishuSettings) {
-                    Text("需飞书应用开通语音识别与 im:message:send_as_bot · 去检查授权")
                 }
             }
         }
@@ -1178,7 +1262,7 @@ private fun WifiCheerCard(
                         )
                         Text(
                             text = when {
-                                !state.wifiConnected -> "当前未连接 Wi-Fi（连上 coast 或重连自动触发）"
+                                !state.wifiConnected -> "当前未连接 Wi-Fi"
                                 state.currentWifiSsid != null -> "当前 Wi-Fi：${state.currentWifiSsid}"
                                 else -> "Wi-Fi 已连接（系统隐藏 SSID，重连自动触发）"
                             },
@@ -1199,187 +1283,166 @@ private fun WifiCheerCard(
     }
 }
 
+
 @Composable
 private fun FeishuSettingsSubPage(
     modifier: Modifier = Modifier,
     authState: FeishuAuthState,
-    onQuickLogin: () -> Unit,
     onSaveConfig: (FeishuConfig) -> Unit,
     onStartOAuth: (FeishuConfig) -> Unit,
     onClearAuth: () -> Unit,
-    onCopyRedirectUri: () -> Unit,
-    onToggleAutoUpload: (Boolean) -> Unit,
-    onTestCreateTask: () -> Unit
+    onCopyRedirectUri: () -> Unit
 ) {
-    var appId by remember(authState) { mutableStateOf(authState.config.appId) }
-    var appSecret by remember(authState) { mutableStateOf(authState.config.appSecret) }
-    var folderToken by remember(authState) { mutableStateOf(authState.config.folderToken) }
-    var manualToken by remember(authState) { mutableStateOf(authState.config.manualAccessToken) }
-    var useLark by remember(authState) { mutableStateOf(authState.config.useLarkDomain) }
-    var autoUpload by remember(authState) { mutableStateOf(authState.config.autoUploadEnabled) }
-    var groupWebhook by remember(authState) { mutableStateOf(authState.config.groupWebhook) }
-
-    fun currentConfig() = FeishuConfig(
-        appId = appId,
-        appSecret = appSecret,
-        folderToken = folderToken,
-        useLarkDomain = useLark,
-        autoUploadEnabled = autoUpload,
-        manualAccessToken = manualToken,
-        groupWebhook = groupWebhook
-    )
-
+    var draft by remember(authState.config) { mutableStateOf(authState.config) }
+    var showImport by remember { mutableStateOf(false) }
+    var importedText by remember { mutableStateOf("") }
+    var importError by remember { mutableStateOf(false) }
+    var showMinutes by remember { mutableStateOf(false) }
+    val hasBridge = draft.groupWebhook.isNotBlank() || draft.pairingKey.isNotBlank() ||
+        draft.flashGroupChatId.isNotBlank() || draft.paipaiP2pChatId.isNotBlank()
+    val error = if (hasBridge) PassportBridge.configError(draft) else null
+    val canSave = error == null && !showImport
     Column(
-        modifier = modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = if (authState.isAuthorized) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
-                        contentDescription = null,
-                        tint = if (authState.isAuthorized) Color(0xFF1B873F) else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Column {
-                        Text(
-                            text = "飞书授权状态",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = authState.statusDetail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onQuickLogin,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(if (authState.isAuthorized) "重新授权(刷新权限)" else "一键登录飞书")
-                    }
-                    if (authState.isAuthorized) {
-                        FilledTonalButton(
-                            onClick = onTestCreateTask,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("测试发工牌闪念群")
-                        }
-                    }
-                }
-                if (authState.isAuthorized) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("停止会议录音后自动上传妙记", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
-                            checked = authState.config.autoUploadEnabled,
-                            onCheckedChange = onToggleAutoUpload
-                        )
-                    }
-                }
-            }
+        Text("工牌任务", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        if (FeishuDefaults.bundled.pairingKey.isNotEmpty()) {
+            Text("个人版已预置飞书和电脑配对配置。请勿转发此安装包。", style = MaterialTheme.typography.bodySmall)
+            TextButton(
+                enabled = !showImport,
+                onClick = { draft = FeishuDefaults.restore(draft) }
+            ) { Text("填入个人版默认配置") }
+        } else {
+            Text(
+                "先在电脑端配置飞书群机器人。Webhook 决定消息发到哪个群，请确认它和目标群 ID 对应。",
+                style = MaterialTheme.typography.bodySmall
+            )
         }
-
-        Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text("高级配置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                OutlinedButton(onClick = onCopyRedirectUri, modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "复制回调地址: ${FeishuAuthManager.REDIRECT_URI}",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelSmall
-                    )
+        OutlinedButton(
+            onClick = { showImport = !showImport; importedText = ""; importError = false },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (showImport) "取消导入" else "粘贴三行配置")
+        }
+        if (showImport) {
+            Text(
+                "请只复制 feishu.groupWebhook、feishu.flashGroupChatId 和 bridge.pairingKey 三行。填入后回复会话默认使用目标群。",
+                style = MaterialTheme.typography.bodySmall
+            )
+            SecretInput(importedText, "粘贴三行 key=value", multiline = true) {
+                importedText = it
+                importError = false
+            }
+            if (importError) Text("格式无效。请检查三行内容，勿粘贴完整配置文件。", color = MaterialTheme.colorScheme.error)
+            Button(onClick = {
+                val parsed = PassportBridge.importSettings(importedText, draft)
+                if (parsed == null) {
+                    importError = true
+                } else {
+                    draft = parsed
+                    importedText = ""
+                    showImport = false
                 }
-                OutlinedTextField(
-                    value = groupWebhook,
-                    onValueChange = { groupWebhook = it },
-                    label = { Text("「工牌闪念」群 Webhook URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = appId,
-                    onValueChange = { appId = it },
-                    label = { Text("App ID (cli_xxx)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = appSecret,
-                    onValueChange = { appSecret = it },
-                    label = { Text("App Secret") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = folderToken,
-                    onValueChange = { folderToken = it },
-                    label = { Text("Drive Folder Token (可选)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = manualToken,
-                    onValueChange = { manualToken = it },
-                    label = { Text("手动 user_access_token (可选)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("使用 Lark 国际版", style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = useLark, onCheckedChange = { useLark = it })
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { onSaveConfig(currentConfig()) },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("保存配置")
-                    }
-                    Button(
-                        onClick = { onStartOAuth(currentConfig()) },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("重新授权")
-                    }
-                }
-                if (authState.isAuthorized) {
-                    TextButton(onClick = onClearAuth, modifier = Modifier.fillMaxWidth()) {
-                        Text("退出飞书授权", color = MaterialTheme.colorScheme.error)
-                    }
-                }
+            }) { Text("填入") }
+        }
+        SecretInput(draft.groupWebhook, "群机器人 Webhook") { draft = PassportBridge.withWebhook(draft, it) }
+        if (draft.useLarkDomain != authState.config.useLarkDomain) {
+            Text(
+                "服务区域已切换，旧区域的凭据已从表单清除。保存后将退出原授权，需重新填写对应区域的应用凭据。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        OutlinedTextField(
+            value = draft.flashGroupChatId,
+            onValueChange = { draft = draft.copy(flashGroupChatId = it.trim()) },
+            label = { Text("目标群 ID（oc_ 开头）") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        SecretInput(draft.pairingKey, "配对密钥（64 位十六进制）") { draft = draft.copy(pairingKey = it.trim()) }
+        OutlinedTextField(
+            value = draft.paipaiP2pChatId,
+            onValueChange = { draft = draft.copy(paipaiP2pChatId = it.trim()) },
+            label = { Text("单独回复的会话 ID（可选）") },
+            supportingText = { Text("留空从目标群读取，私聊请与电脑端设置一致。") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        Text(
+            when {
+                !hasBridge -> "填写以上三项即可发送文字任务和工作流。"
+                !draft.hasAppCredentials -> "可发送文字任务和工作流，结果请在飞书查看。填写下方两项可接收回复并使用语音闪念。"
+                else -> "可使用语音闪念和工牌回传。请确保应用能读取回复会话，并已开通语音识别。"
+            },
+            style = MaterialTheme.typography.bodySmall
+        )
+        HorizontalDivider()
+        Text("飞书应用（可选）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        OutlinedTextField(
+            value = draft.appId,
+            onValueChange = { draft = draft.copy(appId = it.trim()) },
+            label = { Text("App ID") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        SecretInput(draft.appSecret, "App Secret") { draft = draft.copy(appSecret = it.trim()) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (draft.groupWebhook.isBlank()) "使用 Lark 国际版" else "使用 Lark 国际版（由 Webhook 决定）",
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = draft.useLarkDomain,
+                enabled = draft.groupWebhook.isBlank(),
+                onCheckedChange = { draft = PassportBridge.withRegion(draft, it) }
+            )
+        }
+        Button(enabled = canSave, onClick = { onSaveConfig(draft) }, modifier = Modifier.fillMaxWidth()) {
+            Text("保存配置")
+        }
+        Text("只保存在这台手机上。保存不会发送消息。", style = MaterialTheme.typography.bodySmall)
+        HorizontalDivider()
+        OutlinedButton(onClick = { showMinutes = !showMinutes }, modifier = Modifier.fillMaxWidth()) {
+            Text(if (showMinutes) "收起妙记设置" else "飞书妙记同步与授权")
+        }
+        if (showMinutes) {
+            Text(authState.statusDetail, style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = onCopyRedirectUri) {
+                Text("复制回调地址 ${FeishuAuthManager.REDIRECT_URI}", style = MaterialTheme.typography.labelSmall)
+            }
+            SecretInput(draft.folderToken, "Drive Folder Token（可选）") { draft = draft.copy(folderToken = it.trim()) }
+            SecretInput(draft.manualAccessToken, "手动 user_access_token（可选）") {
+                draft = draft.copy(manualAccessToken = it.trim())
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("停止会议录音后自动上传妙记", modifier = Modifier.weight(1f))
+                Switch(checked = draft.autoUploadEnabled, onCheckedChange = { draft = draft.copy(autoUploadEnabled = it) })
+            }
+            Button(
+                enabled = canSave && draft.appId.isNotBlank(),
+                onClick = { onStartOAuth(draft) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("保存并授权妙记") }
+            if (authState.isAuthorized) {
+                TextButton(onClick = onClearAuth) { Text("退出飞书授权", color = MaterialTheme.colorScheme.error) }
             }
         }
     }
+}
+
+@Composable
+private fun SecretInput(value: String, label: String, multiline: Boolean = false, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = !multiline,
+        minLines = if (multiline) 3 else 1,
+        maxLines = if (multiline) 4 else 1,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+        visualTransformation = PasswordVisualTransformation(),
+        modifier = Modifier.fillMaxWidth()
+    )
 }
 
 @Composable
@@ -1442,6 +1505,7 @@ private fun PermissionsSubPage(
     permissionsGranted: Boolean,
     ignoringBatteryOptimizations: Boolean,
     onRequestPermissions: () -> Unit,
+    onRequestOptionalPermissions: () -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
     Column(
@@ -1456,16 +1520,27 @@ private fun PermissionsSubPage(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("运行时权限（蓝牙 / 定位 / 通知）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("蓝牙连接权限", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = if (permissionsGranted) "已全部授权 ✓" else "缺少必要权限，可能影响蓝牙连接、Wi-Fi 识别或周一彩蛋通知。",
+                    text = when {
+                        permissionsGranted -> "已允许扫描和连接工牌 ✓"
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> "请允许访问附近的设备。"
+                        else -> "此 Android 版本扫描蓝牙需要位置权限。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (!permissionsGranted) {
                     Button(onClick = onRequestPermissions, modifier = Modifier.fillMaxWidth()) {
-                        Text("一键申请权限")
+                        Text("申请蓝牙连接权限")
                     }
+                }
+                Text(
+                    "通知、读取已有录音和识别 Wi-Fi 名称的权限可按需授予。拒绝这些可选权限仍能连接工牌。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedButton(onClick = onRequestOptionalPermissions, modifier = Modifier.fillMaxWidth()) {
+                    Text("申请可选权限")
                 }
             }
         }
@@ -1549,14 +1624,14 @@ private fun ConnectionCard(
                             Icons.Rounded.BatteryFull,
                             contentDescription = "Battery",
                             modifier = Modifier.size(18.dp),
-                            tint = if ((state.batteryPercent ?: 100) <= 20) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                Color(0xFF16A34A)
+                            tint = when {
+                                state.batteryPercent == null -> MaterialTheme.colorScheme.outline
+                                state.batteryPercent <= 20 -> MaterialTheme.colorScheme.error
+                                else -> Color(0xFF16A34A)
                             }
                         )
                         Spacer(modifier = Modifier.width(2.dp))
-                        val pctText = state.batteryPercent?.let { "$it%" } ?: "--%"
+                        val pctText = state.batteryPercent?.let { "$it%" } ?: "N/A"
                         val mvText = state.batteryMv?.let {
                             String.format(Locale.US, " (%.2fV)", it / 1000.0)
                         } ?: ""
@@ -1570,7 +1645,7 @@ private fun ConnectionCard(
 
             Text(
                 text = when {
-                    !state.wifiConnected -> "Wi-Fi: 未连接（连上 coast 或重连后触发爸爸加油）"
+                    !state.wifiConnected -> "Wi-Fi: 未连接"
                     state.currentWifiSsid != null -> "Wi-Fi: ${state.currentWifiSsid}"
                     else -> "Wi-Fi: 已连接（系统隐藏 SSID，重连自动触发爸爸加油）"
                 },
@@ -1819,137 +1894,6 @@ private fun FeishuMinutesCard(
             }
         }
     }
-}
-
-@Composable
-private fun FeishuSetupDialog(
-    authState: FeishuAuthState,
-    onDismiss: () -> Unit,
-    onSaveConfig: (FeishuConfig) -> Unit,
-    onStartOAuth: (FeishuConfig) -> Unit,
-    onClearAuth: () -> Unit,
-    onCopyRedirectUri: () -> Unit
-) {
-    var appId by remember(authState) { mutableStateOf(authState.config.appId) }
-    var appSecret by remember(authState) { mutableStateOf(authState.config.appSecret) }
-    var folderToken by remember(authState) { mutableStateOf(authState.config.folderToken) }
-    var manualToken by remember(authState) { mutableStateOf(authState.config.manualAccessToken) }
-    var useLark by remember(authState) { mutableStateOf(authState.config.useLarkDomain) }
-    var autoUpload by remember(authState) { mutableStateOf(authState.config.autoUploadEnabled) }
-    var groupWebhook by remember(authState) { mutableStateOf(authState.config.groupWebhook) }
-
-    fun currentConfig() = FeishuConfig(
-        appId = appId,
-        appSecret = appSecret,
-        folderToken = folderToken,
-        useLarkDomain = useLark,
-        autoUploadEnabled = autoUpload,
-        manualAccessToken = manualToken,
-        groupWebhook = groupWebhook
-    )
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Feishu Minutes Setup") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "Add this Redirect URL in Feishu Open Platform (Security Settings):",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedButton(onClick = onCopyRedirectUri, modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = FeishuAuthManager.REDIRECT_URI,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                }
-                OutlinedTextField(
-                    value = groupWebhook,
-                    onValueChange = { groupWebhook = it },
-                    label = { Text("「工牌闪念」群 Webhook URL") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = appId,
-                    onValueChange = { appId = it },
-                    label = { Text("App ID (cli_xxx)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = appSecret,
-                    onValueChange = { appSecret = it },
-                    label = { Text("App Secret") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = folderToken,
-                    onValueChange = { folderToken = it },
-                    label = { Text("Drive Folder Token (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = manualToken,
-                    onValueChange = { manualToken = it },
-                    label = { Text("Or paste user_access_token (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Use Lark International (larksuite.com)", style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = useLark, onCheckedChange = { useLark = it })
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Auto-upload on stop", style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = autoUpload, onCheckedChange = { autoUpload = it })
-                }
-                Button(
-                    onClick = { onStartOAuth(currentConfig()) },
-                    enabled = appId.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Authorize with Feishu")
-                }
-                if (authState.isAuthorized) {
-                    TextButton(onClick = onClearAuth, modifier = Modifier.fillMaxWidth()) {
-                        Text("Clear saved authorization")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                onSaveConfig(currentConfig())
-                onDismiss()
-            }) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close")
-            }
-        }
-    )
 }
 
 @Composable
@@ -2488,12 +2432,13 @@ private fun KeymapSettingsSubPage(
                     item {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                         Text(
-                            text = "自定义工作流（对应 workflows.json 中的名称）",
+                            text = "自定义工作流（与电脑端名称一致）",
                             style = MaterialTheme.typography.labelMedium
                         )
                         OutlinedTextField(
                             value = customWfName,
-                            onValueChange = { customWfName = it.lowercase(Locale.US).filter { c -> c in 'a'..'z' || c in '0'..'9' || c == '_' || c == '-' } },
+                            onValueChange = { customWfName = it },
+                            supportingText = { Text("1–31 位，以小写字母开头，仅限小写字母、数字、下划线") },
                             label = { Text("工作流名（如 check_leave）") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -2515,7 +2460,7 @@ private fun KeymapSettingsSubPage(
                                 Text("取消")
                             }
                             Button(
-                                enabled = customWfName.isNotBlank(),
+                                enabled = Regex("[a-z][a-z0-9_]{0,30}").matches(customWfName),
                                 onClick = {
                                     val lbl = customWfLabel.ifBlank { customWfName.uppercase(Locale.US).take(16) }
                                     onUpdateSlot(

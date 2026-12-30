@@ -151,7 +151,7 @@ class RecordingsRepository(private val context: Context) {
             Environment.getExternalStorageDirectory(),
             "Recordings/$SUBFOLDER_NAME"
         )
-        val targetDir = if (publicDir.exists() || publicDir.mkdirs()) {
+        val targetDir = if ((publicDir.isDirectory || publicDir.mkdirs()) && publicDir.canWrite()) {
             publicDir
         } else {
             File(context.getExternalFilesDir(null) ?: context.filesDir, "Recordings/$SUBFOLDER_NAME")

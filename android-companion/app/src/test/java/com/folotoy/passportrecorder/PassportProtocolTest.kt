@@ -1,6 +1,7 @@
 package com.folotoy.passportrecorder
 
 import com.folotoy.passportrecorder.ble.PassportProtocol
+import com.folotoy.passportrecorder.ble.RecorderUiState
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -47,6 +48,43 @@ class PassportProtocolTest {
 
         assertNull(PassportProtocol.parseControlLine("{not-json"))
         assertNull(PassportProtocol.parseControlLine("""{"cmd":"rec/start"}""")) // missing session_id
+    }
+
+    @Test
+    fun unavailableBatteryClearsPreviousReadingsIncludingLegacyDoubleZero() {
+        val previous = RecorderUiState(batteryPercent = 90, batteryMv = 4100)
+        for (fields in listOf(
+            """"battery":null,"battery_mv":null""",
+            """"battery":0,"battery_mv":0""",
+            """"batt":0,"battery_mv":0""",
+            """"battery":"invalid","battery_mv":-1"""
+        )) {
+            val status = PassportProtocol.parseControlLine("""{"cmd":"device/status",$fields}""")
+                as PassportProtocol.ControlMessage.DeviceStatus
+            val updated = previous.withDeviceStatus(status)
+            assertNull(updated.batteryPercent)
+            assertNull(updated.batteryMv)
+        }
+    }
+
+    @Test
+    fun explicitNullVoltageClearsStaleValueAndGenuineZeroPercentIsValid() {
+        val previous = RecorderUiState(batteryPercent = 90, batteryMv = 4100)
+        val noVoltage = PassportProtocol.parseControlLine(
+            """{"cmd":"device/status","battery":42,"battery_mv":null}"""
+        ) as PassportProtocol.ControlMessage.DeviceStatus
+        val updated = previous.withDeviceStatus(noVoltage)
+        assertEquals(42, updated.batteryPercent)
+        assertNull(updated.batteryMv)
+        val empty = PassportProtocol.parseControlLine(
+            """{"cmd":"device/status","battery":0,"battery_mv":3280}"""
+        ) as PassportProtocol.ControlMessage.DeviceStatus
+        assertEquals(0, empty.batteryPercent)
+        assertEquals(3280, empty.batteryMv)
+        val partial = PassportProtocol.parseControlLine(
+            """{"cmd":"device/status","batt":74}"""
+        ) as PassportProtocol.ControlMessage.DeviceStatus
+        assertEquals(previous.copy(batteryPercent = 74), previous.withDeviceStatus(partial))
     }
 
     @Test

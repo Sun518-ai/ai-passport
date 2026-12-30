@@ -56,8 +56,12 @@ object PassportProtocol {
             val state: String?,
             val batteryPercent: Int?,
             val batteryMv: Int?,
+            val hasBatteryPercent: Boolean,
+            val hasBatteryMv: Boolean,
             val deviceName: String?,
             val secured: Boolean?,
+            val voiceEnabled: Boolean?,
+            val hasVoiceSetting: Boolean,
             val sessionId: Int?,
             val rawJson: String
         ) : ControlMessage()
@@ -183,17 +187,12 @@ object PassportProtocol {
             }
 
             "device/status" -> {
-                val battery = when {
-                    obj.has("battery") && !obj.isNull("battery") -> obj.optInt("battery")
-                    obj.has("batt") && !obj.isNull("batt") -> obj.optInt("batt")
-                    else -> null
-                }?.takeIf { it in 0..100 }
-
-                val batteryMv = if (obj.has("battery_mv") && !obj.isNull("battery_mv")) {
-                    obj.optInt("battery_mv").takeIf { it > 0 }
-                } else {
-                    null
-                }
+                // Omitted fields leave a partial update unchanged. Explicit null clears a reading.
+                val batteryKey = if (obj.has("battery")) "battery" else "batt"
+                val percent = obj.opt(batteryKey)?.toString()?.toIntOrNull()
+                val millivolts = obj.opt("battery_mv")?.toString()?.toIntOrNull()
+                // Older firmware used a pair of zeroes for an unavailable gauge.
+                val legacyUnavailable = percent == 0 && millivolts == 0
 
                 val state = obj.optString("state", "").ifBlank { null }
                 val deviceName = obj.optString("name", "").ifBlank { null }
@@ -202,10 +201,14 @@ object PassportProtocol {
 
                 ControlMessage.DeviceStatus(
                     state = state,
-                    batteryPercent = battery,
-                    batteryMv = batteryMv,
+                    batteryPercent = percent?.takeIf { !legacyUnavailable && it in 0..100 },
+                    batteryMv = millivolts?.takeIf { it > 0 },
+                    hasBatteryPercent = obj.has(batteryKey),
+                    hasBatteryMv = obj.has("battery_mv"),
                     deviceName = deviceName,
                     secured = secured,
+                    voiceEnabled = obj.opt("voice_enabled") as? Boolean,
+                    hasVoiceSetting = obj.has("voice_enabled"),
                     sessionId = sessionId,
                     rawJson = line
                 )
@@ -264,6 +267,14 @@ object PassportProtocol {
             put("cmd", "time/sync")
             put("epoch", epochSeconds)
             put("tz_offset", tzOffsetSeconds)
+        }
+        return (json.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun buildVoiceSetting(enabled: Boolean): ByteArray {
+        val json = JSONObject().apply {
+            put("cmd", "voice/set")
+            put("enabled", enabled)
         }
         return (json.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
     }

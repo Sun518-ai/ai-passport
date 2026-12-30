@@ -33,9 +33,9 @@ data class KeymapBinding(
 
 object KeymapPresets {
     val MUYU = KeymapBinding("local", "muyu", "MUYU", "电子木鱼 +1（离线）")
-    val BOOK_ROOM = KeymapBinding("workflow", "book_room", "BOOKING ROOM", "一键订空闲会议室（零模型）")
-    val TODAY_AGENDA = KeymapBinding("workflow", "today_agenda", "AGENDA", "播报今日飞书日程（零模型）")
-    val MY_TASKS = KeymapBinding("workflow", "my_tasks", "MY TASKS", "播报未完成待办（零模型）")
+    val BOOK_ROOM = KeymapBinding("workflow", "book_room", "BOOKING ROOM", "预订空闲会议室（需在电脑端额外授权）")
+    val TODAY_AGENDA = KeymapBinding("workflow", "today_agenda", "AGENDA", "查看今日飞书日程（零模型）")
+    val MY_TASKS = KeymapBinding("workflow", "my_tasks", "MY TASKS", "查看未完成待办（零模型）")
     val DAILY_BRIEF = KeymapBinding("workflow", "daily_brief", "DAILY BRIEF", "AI 每日简报（Codex）")
     val VOICE_MEETING = KeymapBinding("voice", "meeting", "MEETING REC", "会议录音 → 飞书妙记")
     val VOICE_TASK = KeymapBinding("voice", "task", "VOICE TASK", "语音闪念 → Codex 问答")

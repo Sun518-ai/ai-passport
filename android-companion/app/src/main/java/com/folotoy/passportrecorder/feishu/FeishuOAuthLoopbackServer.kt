@@ -79,7 +79,7 @@ class FeishuOAuthLoopbackServer(
                 }
             } catch (e: Exception) {
                 if (running.get()) {
-                    Log.w(TAG, "OAuth loopback server stopped: ${e.message}")
+                    Log.w(TAG, "OAuth loopback server stopped")
                 }
             } finally {
                 running.set(false)
