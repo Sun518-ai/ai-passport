@@ -67,13 +67,20 @@ def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
+def _open_with_fallback(req: urllib.request.Request, timeout: int):
+    try:
+        return _opener().open(req, timeout=timeout)
+    except OSError:
+        return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
 def _post(url: str, payload: dict, token: str = "") -> bool:
     headers = {"Content-Type": "application/json; charset=utf-8"}
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers=headers)
     try:
-        with _opener().open(req, timeout=15) as response:
+        with _open_with_fallback(req, timeout=15) as response:
             result = json.loads(response.read())
             if not isinstance(result, dict):
                 return False
@@ -90,14 +97,13 @@ def send_feishu_webhook(webhook_url: str, text: str) -> bool:
 
 
 def _fetch_paipai_tenant_token(app_id: str, app_secret: str, api_base: str) -> str:
-    opener = _opener()
     token_req = urllib.request.Request(
         f"{api_base}/open-apis/auth/v3/tenant_access_token/internal",
         data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with opener.open(token_req, timeout=15) as resp:
+    with _open_with_fallback(token_req, timeout=15) as resp:
         tok_data = json.loads(resp.read().decode("utf-8", errors="replace"))
     return str(tok_data.get("tenant_access_token") or "").strip()
 
@@ -115,7 +121,6 @@ def upload_paipai_audio_file(tenant_token: str, adpcm_bytes: bytes, api_base: st
         f"\r\n--{boundary}--\r\n".encode("utf-8"),
     ]
     body = b"".join(parts)
-    opener = _opener()
     req = urllib.request.Request(
         f"{api_base}/open-apis/im/v1/files",
         data=body,
@@ -125,7 +130,7 @@ def upload_paipai_audio_file(tenant_token: str, adpcm_bytes: bytes, api_base: st
         },
         method="POST",
     )
-    with opener.open(req, timeout=30) as resp:
+    with _open_with_fallback(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     if data.get("code", -1) != 0:
         return ""
